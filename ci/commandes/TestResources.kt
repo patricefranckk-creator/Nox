@@ -19,7 +19,8 @@ fun testResources(): Int {
     check("hystérésis : chaleur 0,55 ne fait pas monter la nominale", ResourcePolicy.pressure(Pressure.NOMINAL, 0, 100_000, s(head = 0.775f)) == Pressure.NOMINAL)
     check("marge 0,66 au repos (HONOR) → nominale", ResourcePolicy.pressure(Pressure.NOMINAL, 0, 100_000, s(head = 0.66f)) == Pressure.NOMINAL)
     check("passage en arrière-plan (niveau 20) n'est pas un manque de mémoire", ResourcePolicy.pressure(Pressure.NOMINAL, 0, 100_000, s(trim = 20)) == Pressure.NOMINAL)
-    check("mémoire critique en cours d'utilisation → contrainte", ResourcePolicy.pressure(Pressure.NOMINAL, 0, 100_000, s(trim = 15)) == Pressure.CONSTRAINED)
+    check("mémoire critique confirmée (800 Mo libres) → contrainte", ResourcePolicy.pressure(Pressure.NOMINAL, 0, 100_000, s(trim = 15, avail = 800)) == Pressure.CONSTRAINED)
+    check("« mémoire critique » avec 1,6 Go libres (HONOR) → nominale", ResourcePolicy.pressure(Pressure.NOMINAL, 0, 100_000, s(trim = 15, avail = 1663)) == Pressure.NOMINAL)
     check("RAM presque au seuil d'Android → contrainte", ResourcePolicy.pressure(Pressure.NOMINAL, 0, 100_000, s(avail = 350)) == Pressure.CONSTRAINED)
     check("1,2 Go libres avec Gemma chargé → nominale", ResourcePolicy.pressure(Pressure.NOMINAL, 0, 100_000, s(avail = 1200)) == Pressure.NOMINAL)
 

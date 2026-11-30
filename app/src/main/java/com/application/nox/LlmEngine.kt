@@ -238,8 +238,15 @@ class LlmEngine(
         val sb = StringBuilder(prefs.persona.trim())
         sb.append("\n\nNous sommes le ").append(now).append('.')
         if (prefs.userName.isNotBlank()) sb.append(" Ton interlocuteur s'appelle ").append(prefs.userName.trim()).append('.')
+        // Banc du 01/12 : sans ces deux règles, Gemma demandait « ton formel ou décontracté ? » au lieu d'écrire le mail
+        sb.append("\n\nQuand on te demande de rédiger (mail, lettre, compte rendu, liste, synthèse, exposé), écris-le tout de suite ")
+            .append("avec des choix raisonnables, dans la forme demandée (titres, listes, formules de politesse…), puis propose d'ajuster. ")
+            .append("Pour une énigme ou un raisonnement, réfléchis brièvement puis donne la réponse.")
         if (withSkills) {
-            sb.append("\n\nPour toute action ou info du téléphone, appelle l'outil au lieu de répondre de tête ; tout calcul passe par « calculer ». ")
+            // Banc du 01/12 : « tout passe par l'outil » faisait chercher « Les Misérables » dans les fiches et calculer la Bastille
+            sb.append("\n\nRéponds de tête à ce que tu sais (culture générale, définitions, raisonnement). Les outils servent aux actions et aux infos ")
+                .append("du téléphone : « internet » pour l'actualité ou ce que tu ignores, « bibliotheque » seulement quand on parle de ses documents ou fiches, ")
+                .append("« calculer » pour un calcul demandé. ")
                 .append("Pour piloter une appli : « ouvrir », puis « ecran » lire, agir, relire après chaque geste, jusqu'au bout. ")
                 .append("Avant d'envoyer, appeler, payer ou supprimer, demande confirmation en une phrase ; si oui, confirme=true. ")
                 .append("Après une action, confirme en une phrase, sans parler de l'outil.")
@@ -737,6 +744,7 @@ class ThinkFilter {
  */
 class LeakedCallFilter(private val firstParam: Map<String, String?>) {
     private val names = firstParam.keys
+    private companion object { const val TAG = "<|tool_call>" }
     private val head = StringBuilder()
     private var decided = false
     private var leaking = false
@@ -746,9 +754,12 @@ class LeakedCallFilter(private val firstParam: Map<String, String?>) {
         if (decided && !leaking) return chunk
         head.append(chunk)
         if (leaking) return ""
-        val h = head.toString().trimStart().removePrefix("call:")
+        val raw = head.toString().trimStart()
+        // « <|tool_call>call:internet{…} » : la balise d'appel elle-même peut arriver écrite en texte
+        if (TAG.startsWith(raw) && raw.length < TAG.length) return ""
+        val h = raw.removePrefix(TAG).trimStart().removePrefix("call:")
         val name = h.takeWhile { it.isLetter() || it == '_' }
-        val stillPossible = name.length == h.length && names.any { it.startsWith(name) }
+        val stillPossible = (name.length == h.length && names.any { it.startsWith(name) }) || "call:".startsWith(h)
         return when {
             name.length < h.length && (h[name.length] == '{' || h[name.length] == '(') && name in names -> { leaking = true; decided = true; "" }
             stillPossible && h.length < 24 -> ""
@@ -759,7 +770,8 @@ class LeakedCallFilter(private val firstParam: Map<String, String?>) {
     /** Fin du flux : texte retenu à afficher (null s'il n'y a rien), et [call] rempli si c'était un appel. */
     fun finish(): String? {
         if (!leaking) return if (decided || head.isEmpty()) null else head.toString().also { head.setLength(0) }
-        val h = head.toString().trimStart().removePrefix("call:").replace("<|\"|>", "\"").replace("<tool_call|>", "")
+        val h = head.toString().trimStart().removePrefix(TAG).trimStart().removePrefix("call:").replace("<|\"|>", "\"").replace("<tool_call|>", "")
+            .substringBefore("```")
         val open = h.indexOfFirst { it == '{' || it == '(' }
         val name = h.substring(0, open.coerceAtLeast(0))
         val close = if (open >= 0 && h[open] == '(') ')' else '}'

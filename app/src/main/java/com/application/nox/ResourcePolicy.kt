@@ -64,7 +64,10 @@ object ResourcePolicy {
             5 -> 0.5f    // TRIM_MEMORY_RUNNING_MODERATE
             else -> 0f
         }
-        return maxOf(byFree, byTrim, if (s.lowMemory) 0.9f else 0f)
+        // certains téléphones (HONOR) envoient « mémoire critique » avec 1,6 Go libres : le signal ne compte
+        // que si la mémoire libre le confirme (moins de 5 fois le seuil d'Android)
+        val trimConfirmed = if (s.availMb < t * 5) byTrim else 0f
+        return maxOf(byFree, trimConfirmed, if (s.lowMemory) 0.9f else 0f)
     }
 
     const val ENTER_ELEVATED = 0.62f
