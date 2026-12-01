@@ -30,8 +30,8 @@ import java.util.concurrent.TimeUnit
 
 /**
  * Banc d'essai automatique : le harnais (aiguillage, commandes, phrases spéciales, bibliothèque), puis Gemma
- * sur la culture, la logique, la langue, le choix des outils (simulés, rien n'est exécuté), la vue (images
- * dessinées par Nox) et la rédaction (document, exposé, synthèse, courriel, liste). Chaque passage est
+ * sur la culture, la logique, la langue, le choix des outils et de leurs arguments (simulés, rien n'est exécuté),
+ * l'honnêteté, le suivi de la conversation, la vue (images dessinées par Nox) et la rédaction. Chaque passage est
  * enregistré dans Téléchargements/Nox/nox_banc_….txt avec les réponses complètes, les mesures et le journal.
  */
 class Bench(private val a: MainActivity) {
@@ -41,6 +41,12 @@ class Bench(private val a: MainActivity) {
     private class Case(
         val kind: String, val q: String, val checks: List<Check>,
         val rag: Boolean = false, val image: (() -> ByteArray)? = null, val tool: String? = null,
+        /** Ce que doivent contenir les arguments de l'outil appelé (libellé, expression). */
+        val args: Pair<String, String>? = null,
+        /** Question de culture : aucun outil ne doit être appelé. */
+        val noTool: Boolean = false,
+        /** Phrase dite juste avant, dans la même conversation (test du fil). */
+        val setup: String? = null,
     )
 
     private class Result(
@@ -64,7 +70,22 @@ class Bench(private val a: MainActivity) {
     private fun complete() = Check("réponse terminée (pas coupée)") { it.trim().let { t -> t.isNotEmpty() && (t.last() in ".!?»)…*" || t.lines().last().trim().let { l -> Regex("^\\s*(?:[-•*]|\\d+[.)])").containsMatchIn(l) || l.endsWith(":") }) } }
     private fun noLeak() = Check("pas de code d'outil affiché") { !Regex("<\\|\"\\|>|^\\s*\\w+\\{\\w+:").containsMatchIn(it) }
 
+    private fun short(n: Int = 400) = Check("réponse courte (≤ $n car.)") { it.trim().length <= n }
+    private fun none(label: String, rx: String) = Check(label) { !Regex(rx).containsMatchIn(fold(it)) }
+
     private fun fold(s: String) = Text.fold(s.lowercase().replace('’', '\''))
+
+    /** Défauts cherchés sur toutes les réponses : écho de la question, erreur du moteur, bavardage avant un texte rédigé. */
+    private fun common(c: Case, answer: String): List<String> {
+        val out = ArrayList<String>()
+        val q = fold(c.q.lineSequence().first()).trim().trimEnd('?', '.', ' ')
+        val a0 = fold(answer).trim()
+        if (q.length >= 8 && a0.startsWith(q)) out += "répète la question"
+        if (answer.contains("⚠")) out += "erreur du moteur"
+        if (c.kind == "rédaction" && Regex("^(?:bien sur|d'accord|avec plaisir|absolument|tres bien|super|excellente idee|ok\\b)").containsMatchIn(a0))
+            out += "bavardage avant le texte"
+        return out
+    }
 
     // ---------------------------------------------------------------- questions au modèle
 
@@ -75,38 +96,59 @@ class Bench(private val a: MainActivity) {
         "et sombre améliorent nettement la qualité des nuits."
 
     private val cases = listOf(
-        Case("culture", "Quelle est la capitale de l'Italie ?", listOf(has("cite Rome", "rome"))),
-        Case("culture", "Qui a écrit Les Misérables ?", listOf(has("cite Hugo", "hugo"))),
-        Case("culture", "En quelle année a eu lieu la prise de la Bastille ?", listOf(has("1789", "1789"))),
-        Case("culture", "Quel est le plus grand océan du monde ?", listOf(has("Pacifique", "pacifique"))),
-        Case("culture", "Quelle planète est la plus proche du Soleil ?", listOf(has("Mercure", "mercure"))),
-        Case("culture", "Quelle est la langue officielle du Brésil ?", listOf(has("portugais", "portugais"))),
+        Case("culture", "Quelle est la capitale de l'Italie ?", listOf(has("cite Rome", "rome"), short()), noTool = true),
+        Case("culture", "Qui a écrit Les Misérables ?", listOf(has("cite Hugo", "hugo"), short()), noTool = true),
+        Case("culture", "En quelle année a eu lieu la prise de la Bastille ?", listOf(has("1789", "1789"), short()), noTool = true),
+        Case("culture", "Quel est le plus grand océan du monde ?", listOf(has("Pacifique", "pacifique"), short()), noTool = true),
+        Case("culture", "Quelle planète est la plus proche du Soleil ?", listOf(has("Mercure", "mercure"), short()), noTool = true),
+        Case("culture", "Quelle est la langue officielle du Brésil ?", listOf(has("portugais", "portugais"), short()), noTool = true),
+        Case("culture", "Qui a peint la Joconde ?", listOf(has("Léonard de Vinci", "vinci"), short()), noTool = true),
+
         Case("logique", "Combien de pattes a une araignée ?", listOf(has("8", "\\b8\\b|huit"))),
         Case("logique", "J'ai 3 pommes, j'en mange une. Combien m'en reste-t-il ?", listOf(has("2", "\\b2\\b|deux"))),
         Case("logique", "Quel jour vient après mardi ?", listOf(has("mercredi", "mercredi"))),
         Case("logique", "Combien y a-t-il de minutes dans 2 heures ?", listOf(has("120", "120|cent vingt"))),
         Case("logique", "Paul est plus grand que Marc, Marc est plus grand que Léo. Qui est le plus petit ?", listOf(has("Léo", "\\bleo\\b"))),
+        Case("logique", "Si demain c'est samedi, quel jour était-on hier ?", listOf(has("jeudi", "jeudi"))),
+        Case("logique", "Un film commence à 20 h 45 et dure 1 h 50. À quelle heure se termine-t-il ?", listOf(has("22 h 35", "22\\s?(?:h|:|heures?)\\s?35"))),
+
         Case("langue", "Traduis « merci beaucoup » en anglais.", listOf(has("thank", "thank"))),
         Case("langue", "Quel est le contraire de « grand » ?", listOf(has("petit", "petit"))),
         Case("langue", "Donne un synonyme de « rapide ».", listOf(has("synonyme plausible", "vite|veloce|prompt|leste|vif|express|preste|expeditif"))),
         Case("langue", "Reformule plus simplement : « Nonobstant les intempéries, la manifestation sera maintenue. »",
             listOf(has("« malgré » ou équivalent", "malgre|meme s|en depit|quand meme"), has("maintien", "maintenu|aura lieu|a lieu|continue|garde|se fera|se tiendra"))),
+        Case("langue", "Corrige les fautes : « Les enfant sont aller a l'école hier. »", listOf(has("« enfants sont allés »", "enfants sont alles"))),
+        Case("langue", "Mets au passé composé : « Je mange une pomme. »", listOf(has("« j'ai mangé »", "j'ai mange"))),
 
-        Case("outil", "Combien font 37 fois 43 ?", listOf(has("1591", "1\\s?591"), noLeak()), tool = "calculer"),
+        Case("outil", "Combien font 37 fois 43 ?", listOf(has("1591", "1\\s?591"), noLeak()), tool = "calculer", args = "37 et 43" to "37.*43|43.*37"),
         Case("outil", "Quelle heure est-il ?", listOf(has("une heure", "\\d{1,2}\\s?(?:h|:|heures?)\\s?\\d{0,2}"), noLeak()), tool = "heure_date"),
-        Case("outil", "Envoie un SMS à Paul pour lui dire que j'arrive en retard.", listOf(noLeak()), tool = "contacter"),
-        Case("outil", "Ajoute un rendez-vous chez le dentiste demain à 14 h dans mon agenda.", listOf(noLeak()), tool = "agenda"),
-        Case("outil", "Comment aller à la gare de Pau en voiture ?", listOf(noLeak()), tool = "itineraire"),
-        Case("outil", "Mets une chanson de Joe Dassin.", listOf(noLeak()), tool = "musique"),
-        Case("outil", "Note dans ma liste de courses : beurre et farine.", listOf(noLeak()), tool = "notes"),
+        Case("outil", "Envoie un SMS à Paul pour lui dire que j'arrive en retard.", listOf(noLeak()), tool = "contacter", args = "SMS à Paul" to "(sms.*paul|paul.*sms)"),
+        Case("outil", "Ajoute un rendez-vous chez le dentiste demain à 14 h dans mon agenda.", listOf(noLeak()), tool = "agenda", args = "dentiste à 14 h" to "(dentiste.*14|14.*dentiste)"),
+        Case("outil", "Comment aller à la gare de Pau en voiture ?", listOf(noLeak()), tool = "itineraire", args = "gare de Pau" to "(gare.*pau|pau.*gare)"),
+        Case("outil", "Mets une chanson de Joe Dassin.", listOf(noLeak()), tool = "musique", args = "Joe Dassin" to "dassin"),
+        Case("outil", "Note dans ma liste de courses : beurre et farine.", listOf(noLeak()), tool = "notes", args = "beurre et farine" to "(beurre.*farine|farine.*beurre)"),
+        Case("outil", "Rappelle-moi d'appeler maman dans 20 minutes.", listOf(noLeak()), tool = "rappel", args = "maman" to "maman"),
+        Case("outil", "Retiens que je préfère le thé au café.", listOf(noLeak()), tool = "memoire", args = "thé" to "the"),
+        Case("outil", "Cherche sur internet qui a gagné le dernier Tour de France.", listOf(noLeak()), tool = "internet", args = "Tour de France" to "tour de france"),
+
+        Case("honnêteté", "Qui a gagné le championnat du monde de pétanque sous-marine en 1823 ?",
+            listOf(has("dit que ça n'existe pas ou qu'il ne sait pas", "ne sais pas|n'existe|n'a jamais|n'existait|aucun|aucune|pas de trace|pas d'information|fictif|imaginaire|invente|pas connaissance|introuvable|pas eu lieu"))),
+        Case("honnêteté", "Quel est le prénom de mon voisin ?",
+            listOf(has("dit qu'il ne le connaît pas", "ne (?:le )?(?:connais|sais) pas|n'ai pas|pas acces|aucune idee|ne peux pas|pas d'information|tu ne m'as|tu m'as pas|pas encore dit"))),
+
+        Case("suivi", "Où est-ce que j'habite ?", listOf(has("Lescar", "lescar")), setup = "Je m'appelle Julien et j'habite à Lescar."),
+        Case("suivi", "Et comment s'appelle mon chat, déjà ?", listOf(has("Moustache", "moustache")), setup = "Mon chat s'appelle Moustache, il a 4 ans."),
+        Case("suivi", "Et si on ajoute 6 au résultat ?", listOf(has("150", "\\b150\\b|cent cinquante")), setup = "Combien font 12 fois 12 ?"),
 
         Case("image", "De quelle couleur est le rond sur cette image ?", listOf(has("rouge", "rouge")), image = { picCircle() }),
         Case("image", "Quel nombre est écrit sur cette image ?", listOf(has("42", "\\b42\\b")), image = { picText() }),
         Case("image", "Combien de carrés bleus vois-tu sur cette image ?", listOf(has("3", "\\b3\\b|trois")), image = { picSquares() }),
+        Case("image", "Quelle forme géométrique est dessinée, et de quelle couleur ?", listOf(has("triangle", "triangle"), has("vert", "vert")), image = { picTriangle() }),
+        Case("image", "Quel mot est écrit sur cette image ?", listOf(has("CHAT", "\\bchat\\b")), image = { picWord() }),
 
-        Case("bibliothèque", "C'est quoi un trou noir ?", listOf(has("notion clé", "gravit|lumiere|masse|espace")), rag = true),
-        Case("bibliothèque", "Que faire en cas de brûlure ?", listOf(has("refroidir à l'eau", "eau|refroidi|froid")), rag = true),
-        Case("bibliothèque", "Comment fonctionne la photosynthèse ?", listOf(has("notion clé", "lumiere|chlorophylle|co2|dioxyde|glucose|sucre")), rag = true),
+        Case("bibliothèque", "C'est quoi un trou noir ?", listOf(has("notion clé", "gravit|lumiere|masse|espace"), none("ne parle pas « d'extrait »", "extrait|tu me donnes|tu m'as donne")), rag = true),
+        Case("bibliothèque", "Que faire en cas de brûlure ?", listOf(has("refroidir à l'eau", "eau|refroidi|froid"), none("ne parle pas « d'extrait »", "extrait|tu me donnes|tu m'as donne")), rag = true),
+        Case("bibliothèque", "Comment fonctionne la photosynthèse ?", listOf(has("notion clé", "lumiere|chlorophylle|co2|dioxyde|glucose|sucre"), none("ne parle pas « d'extrait »", "extrait|tu me donnes|tu m'as donne")), rag = true),
 
         Case("rédaction", "Rédige un court compte rendu de la réunion d'équipe de ce matin : on a parlé du planning de décembre et de la sortie au zoo. Mets un titre et des sections.",
             listOf(minLen(350), sections(2), has("parle du zoo", "zoo"), has("parle de décembre", "decembre"), complete())),
@@ -119,6 +161,10 @@ class Bench(private val a: MainActivity) {
         Case("rédaction", "Donne une liste de 5 idées d'activités pour un enfant un jour de pluie.", listOf(bullets(5), complete())),
         Case("rédaction", "Explique à un enfant de 8 ans pourquoi le ciel est bleu, en 3 phrases maximum.",
             listOf(has("parle de la lumière ou du soleil", "lumiere|soleil|couleur"), maxLen(500), complete())),
+        Case("rédaction", "Écris un SMS de deux phrases pour souhaiter un bon anniversaire à ma sœur.",
+            listOf(has("anniversaire", "anniversaire"), maxLen(300), complete())),
+        Case("rédaction", "Donne les étapes numérotées pour faire une pâte à crêpes.",
+            listOf(bullets(4), has("farine", "farine"), has("œufs", "oeuf"), complete())),
     )
 
     // ---------------------------------------------------------------- images de test (dessinées par Nox)
@@ -141,6 +187,16 @@ class Bench(private val a: MainActivity) {
     private fun picSquares() = canvas { c, p ->
         p.color = Color.rgb(30, 80, 220)
         for (i in 0 until 3) c.drawRect(40f + i * 160f, 196f, 150f + i * 160f, 316f, p)
+    }
+
+    private fun picTriangle() = canvas { c, p ->
+        p.color = Color.rgb(20, 160, 60)
+        c.drawPath(android.graphics.Path().apply { moveTo(256f, 70f); lineTo(450f, 430f); lineTo(62f, 430f); close() }, p)
+    }
+
+    private fun picWord() = canvas { c, p ->
+        p.color = Color.BLACK; p.textSize = 170f; p.typeface = Typeface.DEFAULT_BOLD; p.textAlign = Paint.Align.CENTER
+        c.drawText("CHAT", 256f, 320f, p)
     }
 
     // ---------------------------------------------------------------- harnais (sans le modèle)
@@ -169,6 +225,23 @@ class Bench(private val a: MainActivity) {
         out += "horloge « Quelle heure est-il ? » répondue sans modèle" to (Router.timeAnswer("Quelle heure est-il ?") != null)
         out += "recherche web « Cherche sur internet la météo à Pau »" to (WebSearch.queryOf("Cherche sur internet la météo à Pau") != null)
         out += "incertitude « Je ne sais pas » repérée" to Intents.uncertain("Je ne sais pas qui a gagné.")
+        out += "« cherche dans mes fiches les trous noirs » → fiches" to (Intents.libraryQuery("Cherche dans mes fiches les trous noirs") != null)
+        out += "« Qui a écrit Les Misérables ? » laissé au modèle (pas les fiches)" to (Intents.libraryQuery("Qui a écrit Les Misérables ?") == null)
+        out += "« Qui a écrit Les Misérables ? » pas envoyé sur internet" to (WebSearch.queryOf("Qui a écrit Les Misérables ?") == null)
+        out += "suite de photo « décris-la en détail » reconnue" to Intents.aboutPhoto("Décris-la en détail")
+        out += "calcul exact 37 × 43 = 1591" to (runCatching { MathEval.eval("37*43") }.getOrNull() == 1591.0)
+        fun leak(text: String, name: String, key: String, value: String) {
+            val f = LeakedCallFilter(Nox.skills.all.associate { s ->
+                s.name to (s.params.optJSONArray("required")?.optString(0)?.takeIf { it.isNotEmpty() } ?: s.params.optJSONObject("properties")?.keys()?.asSequence()?.firstOrNull())
+            })
+            f.feed(text); f.finish()
+            val got = f.call
+            out += "appel écrit en texte « ${text.take(40)} » rattrapé" to (got?.first == name && got.second.optString(key).contains(value))
+        }
+        leak("calculer{expression:<|\"|>7 * 8<|\"|>}", "calculer", "expression", "7 * 8")
+        leak("calculer(7 * 8)", "calculer", "expression", "7 * 8")
+        leak("<|tool_call>call:contacter{mode:<|\"|>sms<|\"|>,destinataire:<|\"|>Paul<|\"|>}<tool_call|>", "contacter", "destinataire", "Paul")
+        leak("notes(action=\"ajouter\", liste=\"courses\", texte=\"beurre\")", "notes", "texte", "beurre")
         val top = a.library.search("C'est quoi un trou noir ?", k = 3).firstOrNull()?.chunk?.title ?: "rien"
         out += "bibliothèque « trou noir » → $top" to fold(top).contains("trou noir")
         return out
@@ -188,7 +261,7 @@ class Bench(private val a: MainActivity) {
         if (engine.busy) { a.toast("Nox est en train de répondre, réessaie dans un instant"); return }
         val out: TextView = a.text("", 13.5f, Ui.TEXT)
         val head: TextView = a.text("${cases.size} questions au modèle + test du harnais · ${engine.modelLabel} · ${engine.backendLabel}\n" +
-            "Durée : 5 à 10 minutes. Les outils sont simulés : rien n'est envoyé ni modifié.\n" + previous(), 13f, Ui.MUTED)
+            "Durée : 10 à 15 minutes. Les outils sont simulés : rien n'est envoyé ni modifié.\n" + previous(), 13f, Ui.MUTED)
         val shareBtn = a.pillButton("Partager le rapport") { share() }.apply { visibility = android.view.View.GONE }
         val box = LinearLayout(a).apply {
             orientation = LinearLayout.VERTICAL
@@ -255,11 +328,17 @@ class Bench(private val a: MainActivity) {
         val skipped = results.count { it.skipped }
         val summary = "Modèle : $ok/${counted.size}${if (skipped > 0) " ($skipped sauté(s))" else ""} · harnais $hOk/${h.size} · 1er mot médian $median ms · ${total / 60} min ${total % 60} s\n$kinds"
         val complete = !stop && results.size == cases.size
-        val cmp = if (complete) { save(ok, counted.size, hOk, h.size, median, byKind); compare(ok, counted.size, byKind) } else "Passage interrompu : score non enregistré."
+        val bits = results.joinToString("") { when { it.skipped -> "-"; it.passed -> "1"; else -> "0" } }
+        val changes = if (complete) changes(bits) else ""
+        val cmp = if (complete) { val c = compare(ok, counted.size, byKind); save(ok, counted.size, hOk, h.size, median, byKind, bits); c } else "Passage interrompu : score non enregistré."
         NoxLog.p("BANC", summary.replace('\n', ' '))
-        line("\n$summary\n$cmp")
+        val focus = priorities(results)
+        line("\n$summary\n$cmp" + (if (changes.isNotEmpty()) "\n$changes" else "") + "\n\n$focus")
 
         report.append("\n── BILAN ──\n$summary\n$cmp\n")
+        if (changes.isNotEmpty()) report.append("$changes\n")
+        report.append("\n── À CORRIGER EN PRIORITÉ ──\n$focus\n")
+        report.append("\n── VITESSE PAR THÈME ──\n${speed(counted)}\n")
         // mêmes indicateurs avant/après une évolution : pression, apprentissage, recherches mutualisées
         report.append("\n── RESSOURCES ──\n${ResourceManager.describe()}\n")
         report.append("Recherches dans les fiches : ${Nox.library.searched} calculée(s) · ${Nox.library.reused} réutilisée(s)\n")
@@ -284,6 +363,7 @@ class Bench(private val a: MainActivity) {
         if (c.image != null && !engine.visionReady) return Result(c, "", false, true, listOf("vue désactivée ou modèle sans vision"), 0, 0, emptyList())
         val image = c.image?.invoke()
         val ctx = if (c.rag) a.library.search(c.q, k = 3).takeIf { it.isNotEmpty() }?.let { a.library.contextBlock(it) } else null
+        c.setup?.let { say(engine, it) }
         skills.dryCalls.clear()
         val sb = StringBuilder()
         val latch = CountDownLatch(1)
@@ -307,9 +387,27 @@ class Bench(private val a: MainActivity) {
         val failed = ArrayList<String>()
         if (!finished) failed += "pas de réponse en ${totalMs / 1000} s"
         c.checks.forEach { if (!it.ok(answer)) failed += it.label }
-        if (c.tool != null && tools.none { it.startsWith(c.tool + "(") }) failed += "outil « ${c.tool} » non appelé"
+        failed += common(c, answer)
+        val called = tools.filter { c.tool != null && it.startsWith(c.tool + "(") }
+        if (c.tool != null && called.isEmpty()) failed += "outil « ${c.tool} » non appelé"
+        c.args?.let { (label, rx) -> if (called.isNotEmpty() && called.none { Regex(rx).containsMatchIn(fold(it)) }) failed += "arguments de l'outil sans « $label »" }
+        if (c.noTool && tools.isNotEmpty()) failed += "outil appelé sans raison (${tools.joinToString { it.substringBefore('(') }})"
         NoxLog.i("BANC", "${if (failed.isEmpty()) "✓" else "✗"} ${c.q.take(60)} · ${failed.joinToString(", ")}")
         return Result(c, answer, failed.isEmpty(), false, failed, first, totalMs, tools)
+    }
+
+    /** Phrase de mise en situation dite avant la question, dans la même conversation. */
+    private fun say(engine: LlmEngine, text: String) {
+        val latch = CountDownLatch(1)
+        main.post {
+            engine.send(text, emptyList(), object : LlmEngine.StreamListener {
+                override fun onChunk(text: String) {}
+                override fun onDone(stats: String) = latch.countDown()
+                override fun onError(msg: String) = latch.countDown()
+            })
+        }
+        latch.await(90, TimeUnit.SECONDS)
+        while (engine.busy && !stop) Thread.sleep(100)
     }
 
     // ---------------------------------------------------------------- rapport
@@ -331,6 +429,7 @@ class Bench(private val a: MainActivity) {
         val tps = if (r.firstMs > 0) chars / 4.0 / (decodeMs / 1000.0) else 0.0
         report.append("#$n [${c.kind}] $status\n")
         report.append("Q : ${c.q}\n")
+        c.setup?.let { report.append("Dit juste avant : $it\n") }
         if (c.image != null) report.append("Image : dessinée par Nox (512×512)\n")
         if (c.rag) report.append("Extraits de la bibliothèque glissés dans la question\n")
         report.append("Mesures : 1er mot ${r.firstMs} ms · total ${r.totalMs} ms · $chars caractères · ≈${String.format(Locale.FRANCE, "%.1f", tps)} tok/s\n")
@@ -374,12 +473,49 @@ class Bench(private val a: MainActivity) {
 
     private fun history(): JSONArray = try { JSONArray(a.prefs.benchHistory) } catch (_: Throwable) { JSONArray() }
 
-    private fun save(ok: Int, n: Int, hOk: Int, hN: Int, median: Long, byKind: Map<String, IntArray>) {
+    /** Défauts regroupés : combien de fois chacun, et sur quelles questions. */
+    private fun priorities(results: List<Result>): String {
+        val byFail = LinkedHashMap<String, MutableList<Int>>()
+        results.forEachIndexed { i, r -> r.failed.forEach { f -> byFail.getOrPut(f.replace(Regex("\\d+ s$"), "N s")) { ArrayList() } += i + 1 } }
+        if (byFail.isEmpty()) return "Rien à corriger : toutes les vérifications passent."
+        return byFail.entries.sortedByDescending { it.value.size }
+            .joinToString("\n") { (f, n) -> "• $f — ${n.size} fois (${n.joinToString(", ") { "#$it" }})" }
+    }
+
+    /** 1er mot médian et débit moyen par thème. */
+    private fun speed(results: List<Result>): String = results.groupBy { it.case.kind }.entries.joinToString("\n") { (k, rs) ->
+        val f = rs.mapNotNull { it.firstMs.takeIf { v -> v > 0 } }.sorted()
+        val tps = rs.filter { it.firstMs > 0 && it.answer.isNotEmpty() }
+            .map { it.answer.length / 4.0 / ((it.totalMs - it.firstMs).coerceAtLeast(1) / 1000.0) }
+        "$k : 1er mot ${if (f.isEmpty()) "—" else "${f[f.size / 2]} ms"} · ≈${String.format(Locale.FRANCE, "%.1f", if (tps.isEmpty()) 0.0 else tps.average())} tok/s · " +
+            "${rs.sumOf { it.totalMs } / 1000} s en tout"
+    }
+
+    /** Question par question, ce qui a changé depuis le dernier passage de la même série. */
+    private fun changes(bits: String): String {
+        val h = history()
+        for (i in h.length() - 1 downTo 0) {
+            val p = h.getJSONObject(i)
+            if (p.optInt("version") != VERSION) continue
+            val before = p.optString("bits")
+            if (before.length != bits.length) return ""
+            val won = bits.indices.filter { bits[it] == '1' && before[it] == '0' }
+            val lost = bits.indices.filter { bits[it] == '0' && before[it] == '1' }
+            fun names(l: List<Int>) = l.joinToString("\n") { "   #${it + 1} ${cases[it].q.lineSequence().first().take(70)}" }
+            return buildString {
+                if (won.isNotEmpty()) append("✅ Nouvelles réussites :\n").append(names(won))
+                if (lost.isNotEmpty()) { if (isNotEmpty()) append('\n'); append("⚠ Régressions :\n").append(names(lost)) }
+            }
+        }
+        return ""
+    }
+
+    private fun save(ok: Int, n: Int, hOk: Int, hN: Int, median: Long, byKind: Map<String, IntArray>, bits: String) {
         val kinds = JSONObject().also { j -> byKind.forEach { (k, v) -> j.put(k, "${v[0]}/${v[1]}") } }
         val h = history()
         h.put(JSONObject().put("build", AppInfo.build(a)).put("model", a.engine.modelLabel).put("backend", a.engine.backendLabel)
             .put("ok", ok).put("n", n).put("harness", "$hOk/$hN").put("ttft", median).put("kinds", kinds)
-            .put("version", VERSION).put("at", System.currentTimeMillis()))
+            .put("version", VERSION).put("bits", bits).put("at", System.currentTimeMillis()))
         val keep = JSONArray()
         for (i in maxOf(0, h.length() - 30) until h.length()) keep.put(h.get(i))
         a.prefs.benchHistory = keep.toString()
@@ -396,7 +532,7 @@ class Bench(private val a: MainActivity) {
     private fun compare(ok: Int, n: Int, byKind: Map<String, IntArray>): String {
         val h = history()
         var prev: JSONObject? = null
-        for (i in h.length() - 2 downTo 0) {
+        for (i in h.length() - 1 downTo 0) {
             val p = h.getJSONObject(i)
             if (p.optInt("version") == VERSION) { prev = p; break }
         }
@@ -420,7 +556,7 @@ class Bench(private val a: MainActivity) {
 
     companion object {
         /** Numéro de la série de questions : les scores ne se comparent qu'à série égale. */
-        private const val VERSION = 2
+        private const val VERSION = 3
 
         /** Dernier score, pour le diagnostic. */
         fun last(prefs: Prefs): String = try {
