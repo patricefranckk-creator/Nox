@@ -49,6 +49,9 @@ object NoxLog {
 
     /** Dernier tour de génération mesuré (vitesse, moteur…), ou null. */
     fun lastTurn(): Turn? = synchronized(turns) { turns.lastOrNull() }
+
+    /** Les 100 derniers tours mesurés. */
+    fun turns(): List<Turn> = synchronized(turns) { turns.toList() }
     private var dir: File? = null
     private var appCtx: Context? = null
     @Volatile var verbose = false

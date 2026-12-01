@@ -30,6 +30,7 @@ import android.widget.LinearLayout
 import android.widget.ScrollView
 import android.widget.TextView
 import com.application.nox.Ui.dp
+import org.json.JSONArray
 import com.application.nox.Ui.pillButton
 import com.application.nox.Ui.text
 import java.io.File
@@ -139,6 +140,9 @@ class Diagnostic(private val a: MainActivity) {
             "Autorisations" to ::permissions,
             "Réglages" to ::settings,
             "Conversations & performances" to ::conversations,
+            "Efficacité : usage réel" to ::efficiency,
+            "Poids de la consigne de Gemma" to ::promptWeight,
+            "Ce qu'il faut améliorer" to ::advice,
             "Fermetures précédentes" to ::exits,
             "Erreurs récentes" to ::errors,
         )
@@ -634,6 +638,100 @@ class Diagnostic(private val a: MainActivity) {
         }
         c.status = Status.INFO
         c.summary = "${msgs.size} messages · ${NoxLog.summary().substringBefore(" · ")}"
+    }
+
+    /** Comptes tirés du journal : ce qui coûte du temps ou rate pendant l'usage réel. */
+    private fun journalCounts(): Map<String, Int> {
+        val e = NoxLog.entries()
+        fun n(rx: String) = e.count { Regex(rx).containsMatchIn(it.msg) }
+        return linkedMapOf(
+            "appels d'outil écrits en texte" to n("Appel d'outil écrit en texte"),
+            "appels d'outil mal formés rattrapés" to n("mal formé rattrapé"),
+            "réponses vides après un outil" to n("Réponse vide après un outil"),
+            "mémoire de travail pleine" to n("Mémoire de travail pleine"),
+            "outils en échec" to e.count { it.cat == "OUTIL" && it.lvl == NoxLog.Lvl.E },
+            "générations en erreur" to e.count { it.cat == "GEN" && it.lvl == NoxLog.Lvl.E },
+            "générations interrompues" to n("Génération interrompue"),
+        )
+    }
+
+    private fun efficiency(c: Check) {
+        val turns = NoxLog.turns()
+        if (turns.isEmpty()) c.line("Aucun tour mesuré depuis le lancement : discute un peu avec Nox puis relance le diagnostic.")
+        fun med(v: List<Long>) = v.sorted().let { if (it.isEmpty()) 0L else it[it.size / 2] }
+        turns.groupBy { it.mode }.forEach { (mode, l) ->
+            c.line(String.format(Locale.FRANCE, "Mode %s : %d tours · 1er mot médian %d ms (pire %d) · %.1f tok/s · RAG %d ms en moyenne (%d tours avec fiches) · outils %d",
+                mode, l.size, med(l.map { it.ttftMs }), l.maxOf { it.ttftMs }, l.map { it.tps }.average(),
+                l.map { it.ragMs }.average().toLong(), l.count { it.ragHits > 0 }, l.sumOf { it.tools }))
+        }
+        if (turns.isNotEmpty()) {
+            val full = turns.count { it.ctxPct >= 80 }
+            c.line("Contexte : ${turns.maxOf { it.ctxPct }} % au plus haut · $full tour(s) au-dessus de 80 %")
+            val slow = turns.filter { it.ttftMs > 4000 }
+            if (slow.isNotEmpty()) c.line("Tours lents (1er mot > 4 s) : ${slow.size} · dont ${slow.count { it.ragHits > 0 }} avec fiches et ${slow.count { it.tools > 0 }} avec outils")
+        }
+        val tools = NoxLog.entries().filter { it.cat == "OUTIL" && it.lvl == NoxLog.Lvl.I && it.msg.contains("→") }
+            .groupingBy { it.msg.substringBefore('(').trim() }.eachCount()
+        c.line("Outils utilisés : ${tools.entries.sortedByDescending { it.value }.joinToString { "${it.key} ×${it.value}" }.ifBlank { "aucun" }}")
+        val counts = journalCounts()
+        counts.forEach { (k, v) -> c.line("${if (v > 0) "•" else "·"} $k : $v") }
+        val problems = counts.values.sum()
+        if (problems > 0) c.warn("$problems incident(s) pendant l'usage")
+        c.summary = if (turns.isEmpty()) "pas encore de tour mesuré" else
+            "${turns.size} tours · 1er mot médian ${med(turns.map { it.ttftMs })} ms · $problems incident(s)"
+    }
+
+    private fun promptWeight(c: Check) {
+        val prompt = Nox.engine.promptPreview()
+        val persona = Nox.prefs.persona.trim().length
+        val tools = prompt.substringAfter("[Outils décrits à Gemma]", "").length
+        val rules = prompt.length - persona - tools
+        val ctx = Nox.prefs.contextTokens
+        fun tok(chars: Int) = chars / 3
+        val pct = tok(prompt.length) * 100 / ctx.coerceAtLeast(1)
+        c.line("Personnalité : $persona car. (≈${tok(persona)} jetons)")
+        c.line("Règles, date, souvenirs : $rules car. (≈${tok(rules)} jetons)")
+        c.line("Description des outils : $tools car. (≈${tok(tools)} jetons)")
+        c.line("Total ≈${tok(prompt.length)} jetons, soit $pct % de la mémoire de travail ($ctx jetons) occupés avant ta première phrase")
+        Nox.skills.all.sortedByDescending { it.description.length + it.params.toString().length }.take(5).forEach {
+            c.line("  outil le plus long : ${it.name} (${it.description.length + it.params.toString().length} car.)")
+        }
+        if (pct >= 30) c.warn("La consigne prend $pct % de la mémoire de travail : la raccourcir accélérerait le 1er mot")
+        c.summary = "≈${tok(prompt.length)} jetons · $pct % du contexte"
+    }
+
+    /** Conseils concrets, du plus utile au moins utile, à partir de tout ce qui précède. */
+    private fun advice(c: Check) {
+        val tips = ArrayList<String>()
+        val en = Nox.engine
+        if (Nox.store.embedFile() == null) tips += "Installer EmbeddingGemma (Menu › Modèles) : la recherche dans les fiches comprendrait le sens, pas seulement les mots."
+        if (en.ready && en.backendLabel.contains("CPU", true)) tips += "Passer le moteur en GPU dans les réglages : réponses nettement plus rapides."
+        val counts = journalCounts()
+        if ((counts["mémoire de travail pleine"] ?: 0) > 0) tips += "La mémoire de travail se remplit : touche « Nouvelle conversation » plus souvent, ou augmente le contexte si la RAM le permet."
+        if ((counts["appels d'outil écrits en texte"] ?: 0) + (counts["appels d'outil mal formés rattrapés"] ?: 0) > 2)
+            tips += "Gemma écrit souvent ses appels d'outil en texte : envoie-moi ce diagnostic, je simplifierai la description des outils concernés."
+        val turns = NoxLog.turns()
+        val voice = turns.filter { it.mode != "texte" }.map { it.ttftMs }.sorted()
+        if (voice.isNotEmpty() && voice[voice.size / 2] > 2500) tips += "En vocal, le 1er mot arrive en ${voice[voice.size / 2]} ms (médiane) : une consigne plus courte en vocal aiderait."
+        val ragSlow = turns.filter { it.ragMs > 800 }
+        if (ragSlow.size >= 3) tips += "La recherche dans les fiches prend plus de 0,8 s sur ${ragSlow.size} tours : la bibliothèque gagnerait à être allégée ou indexée autrement."
+        val prompt = en.promptPreview().length / 3
+        if (prompt * 100 / Nox.prefs.contextTokens.coerceAtLeast(1) >= 30) tips += "La consigne de Gemma est longue (≈$prompt jetons) : on peut l'élaguer ensemble."
+        try {
+            val h = JSONArray(Nox.prefs.benchHistory)
+            if (h.length() == 0) tips += "Lancer le banc d'essai (Menu › Banc d'essai) pour mesurer la qualité des réponses."
+            else h.getJSONObject(h.length() - 1).optJSONObject("kinds")?.let { k ->
+                val weak = k.keys().asSequence().map { it to k.optString(it) }
+                    .mapNotNull { (n, v) -> val p = v.split('/'); val a = p[0].toIntOrNull(); val b = p.getOrNull(1)?.toIntOrNull(); if (a == null || b == null || b == 0) null else Triple(n, a, b) }
+                    .filter { it.second < it.third }.sortedBy { it.second.toDouble() / it.third }.take(2).toList()
+                if (weak.isNotEmpty()) tips += "Thèmes les plus faibles au dernier banc : ${weak.joinToString { "${it.first} ${it.second}/${it.third}" }}."
+            }
+        } catch (_: Throwable) {}
+        if (ResourceManager.pressure == ResourcePolicy.Pressure.CONSTRAINED) tips += "Le téléphone est sous contrainte (chaleur ou mémoire) : ferme les applis lourdes ou laisse-le refroidir."
+        tips.forEachIndexed { i, t -> c.line("${i + 1}. $t") }
+        if (tips.isEmpty()) c.line("Rien d'évident à améliorer : tout tourne bien.")
+        c.status = if (tips.isEmpty()) Status.OK else Status.INFO
+        c.summary = if (tips.isEmpty()) "rien à signaler" else "${tips.size} piste(s)"
     }
 
     private fun exits(c: Check) {
