@@ -239,8 +239,12 @@ class LlmEngine(
         sb.append("\n\nNous sommes le ").append(now).append('.')
         if (prefs.userName.isNotBlank()) sb.append(" Ton interlocuteur s'appelle ").append(prefs.userName.trim()).append('.')
         // Banc du 01/12 : sans ces deux règles, Gemma demandait « ton formel ou décontracté ? » au lieu d'écrire le mail
-        sb.append("\n\nQuand on te demande de rédiger (mail, lettre, compte rendu, liste, synthèse, exposé), écris-le tout de suite ")
-            .append("avec des choix raisonnables, dans la forme demandée (titres, listes, formules de politesse…), puis propose d'ajuster. ")
+        // Banc du 01/12 (2) : textes sans intertitres ni listes, précédés de bavardage, trop longs ou coupés
+        sb.append("\n\nQuand on te demande de rédiger (mail, lettre, compte rendu, liste, synthèse, exposé, article), écris-le tout de suite ")
+            .append("avec des choix raisonnables : commence directement par le texte, sans phrase d'introduction. ")
+            .append("Un texte rédigé s'affiche à l'écran : là, le markdown est permis (intertitres ##, listes à tirets, gras) quand on demande ")
+            .append("des intertitres, des points, des étapes ou une liste. Respecte exactement le nombre d'éléments, de paragraphes ou de mots demandé, ")
+            .append("et termine toujours le texte. Ensuite, une seule courte phrase pour proposer d'ajuster. ")
             .append("Pour une énigme ou un raisonnement, réfléchis brièvement puis donne la réponse.")
         if (withSkills) {
             // Banc du 01/12 : « tout passe par l'outil » faisait chercher « Les Misérables » dans les fiches et calculer la Bastille
@@ -463,6 +467,7 @@ class LlmEngine(
             }
             charsInContext += approxChars
             skills.callsThisTurn.set(0)
+            skills.lastResult = null
             inference?.release()
             inference = ResourceManager.begin(ResourcePolicy.Activity.INFERENCE)
             NoxLog.d("GEN", "Envoi ($mode, ≈${(approxChars / CHARS_PER_TOKEN).toInt()} jetons) · ${NoxLog.memSnapshot()}")
@@ -496,7 +501,8 @@ class LlmEngine(
                         }
                         leak.call?.let { (name, args) ->
                             val t = NoxLog.chrono()
-                            val out = try { skills.all.first { it.name == name }.run(args) } catch (e: Throwable) { "Je n'ai pas pu utiliser l'outil $name : ${e.message}" }
+                            // même chemin qu'un vrai appel : le banc d'essai le simule, les actions sensibles demandent confirmation
+                            val out = try { skills.invoke(name, args) } catch (e: Throwable) { "Je n'ai pas pu utiliser l'outil $name : ${e.message}" }
                             NoxLog.w("OUTIL", "Appel d'outil écrit en texte par le modèle, exécuté quand même : $name($args) → ${out.take(80)} · ${t.ms()} ms")
                             if (tFirst == 0L) tFirst = System.nanoTime()
                             chars += out.length
@@ -509,6 +515,12 @@ class LlmEngine(
                             if (list.isNotEmpty()) { NoxLog.d("GEN", "Relances : ${list.joinToString(" | ")}"); post { l.onSuggestions(list) } }
                         }
                         charsInContext += chars
+                        // outil appelé mais rien dit ensuite : on montre au moins son résultat
+                        if (chars == 0) skills.lastResult?.takeIf { it.isNotBlank() }?.let { r ->
+                            NoxLog.w("GEN", "Réponse vide après un outil : son résultat est affiché")
+                            if (tFirst == 0L) tFirst = System.nanoTime()
+                            chars += r.length; post { l.onChunk(r) }
+                        }
                         if (heavyChars >= LIGHTEN_MIN) lightenPending = true
                         busy = false
                         inference?.release()
@@ -528,6 +540,8 @@ class LlmEngine(
                             NoxLog.w("GEN", "Mémoire de travail pleine : reprise sur une conversation allégée", throwable)
                             busy = true
                             worker.execute { submitNow(msg, approxChars, transcript, history, l, mode, retried = true) }
+                        } else if (chars == 0 && recoverToolCall(throwable, l, t0)) {
+                            // appel d'outil mal formé refusé par LiteRT-LM : rattrapé et exécuté
                         } else {
                             NoxLog.e("GEN", "Erreur pendant la génération ($mode)", throwable)
                             post { l.onError(friendly(throwable)) }
@@ -547,6 +561,25 @@ class LlmEngine(
     fun contextBudget(messageChars: Int): Int = (roomAfterCompaction() - messageChars - 200).coerceAtLeast(600)
 
     private fun isContextFull(t: Throwable) = (t.message ?: "").let { it.contains("exceeds available state", true) || it.contains("Status Code: 9") }
+
+    /**
+     * LiteRT-LM rejette un appel d'outil mal écrit (« Failed to parse tool calls ») et renvoie le texte brut :
+     * on le relit avec le même analyseur que les appels écrits en texte, puis on exécute l'outil.
+     */
+    private fun recoverToolCall(t: Throwable, l: StreamListener, t0: Long): Boolean {
+        val msg = t.message ?: return false
+        if (!msg.contains("parse tool call", true) && !msg.contains("parse FC tool", true)) return false
+        val raw = Regex("(<\\|tool_call>)?call:[\\s\\S]*?(<tool_call\\|>|$)").find(msg.substringAfter("full response:", msg))?.value ?: return false
+        val f = LeakedCallFilter(skills.all.associate { s ->
+            s.name to (s.params.optJSONArray("required")?.optString(0)?.takeIf { it.isNotEmpty() } ?: s.params.optJSONObject("properties")?.keys()?.asSequence()?.firstOrNull())
+        })
+        f.feed(raw); f.finish()
+        val (name, args) = f.call ?: return false
+        val out = try { skills.invoke(name, args) } catch (e: Throwable) { "Je n'ai pas pu utiliser l'outil $name : ${e.message}" }
+        NoxLog.w("OUTIL", "Appel d'outil mal formé rattrapé : $name($args) → ${out.take(80)}")
+        post { l.onChunk(out); l.onDone(stats(t0, System.nanoTime(), out.length)) }
+        return true
+    }
 
     private fun friendly(t: Throwable): String = when {
         isContextFull(t) -> "Ma mémoire de travail est pleine, même allégée. Raccourcis la demande ou passe le contexte à 8K dans Réglages."

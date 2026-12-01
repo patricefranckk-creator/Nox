@@ -382,24 +382,35 @@ class Skills(private val ctx: Context, private val library: Library) {
             override fun getToolDescriptionJsonString(): String =
                 JSONObject().put("name", s.name).put("description", s.description).put("parameters", s.params).toString()
 
-            override fun execute(paramsJsonString: String): String {
-                callsThisTurn.incrementAndGet()
-                if (dryRun) {
-                    dryCalls += "${s.name}($paramsJsonString)"
-                    NoxLog.i("BANC", "Outil simulé : ${s.name}($paramsJsonString)")
-                    if (s.name !in SAFE_IN_TEST) return "C'est fait (simulation du banc d'essai)."
-                }
-                val c = NoxLog.chrono()
-                return try {
-                    val r = s.run(JSONObject(paramsJsonString.ifBlank { "{}" }))
-                    NoxLog.i("OUTIL", "${s.name}($paramsJsonString) → ${r.replace('\n', ' ').take(160)} · ${c.ms()} ms")
-                    if (FAILED.containsMatchIn(r)) retryAdvice(s.name, r) else r
-                } catch (t: Throwable) {
-                    NoxLog.e("OUTIL", "${s.name}($paramsJsonString) a échoué en ${c.ms()} ms", t)
-                    retryAdvice(s.name, "Échec : ${t.message ?: t.javaClass.simpleName}")
-                }
-            }
+            override fun execute(paramsJsonString: String): String = invoke(s, paramsJsonString)
         })
+    }
+
+    /** Dernier résultat d'outil du tour (montré si le modèle n'ajoute rien après). */
+    @Volatile var lastResult: String? = null
+
+    /** Appel écrit en texte par le modèle : même chemin qu'un vrai appel (simulation du banc, confirmations, journal). */
+    fun invoke(name: String, args: JSONObject): String =
+        all.firstOrNull { it.name == name }?.let { invoke(it, args.toString()) } ?: "Je ne connais pas l'outil $name."
+
+    /** Seul chemin d'exécution des outils : compteur du tour, simulation du banc, journal, deuxième chance. */
+    private fun invoke(s: Skill, paramsJsonString: String): String {
+        callsThisTurn.incrementAndGet()
+        if (dryRun) {
+            dryCalls += "${s.name}($paramsJsonString)"
+            NoxLog.i("BANC", "Outil simulé : ${s.name}($paramsJsonString)")
+            if (s.name !in SAFE_IN_TEST) return "C'est fait (simulation du banc d'essai).".also { lastResult = it }
+        }
+        val c = NoxLog.chrono()
+        return try {
+            val r = s.run(JSONObject(paramsJsonString.ifBlank { "{}" }))
+            NoxLog.i("OUTIL", "${s.name}($paramsJsonString) → ${r.replace('\n', ' ').take(160)} · ${c.ms()} ms")
+            lastResult = r
+            if (FAILED.containsMatchIn(r)) retryAdvice(s.name, r) else r
+        } catch (t: Throwable) {
+            NoxLog.e("OUTIL", "${s.name}($paramsJsonString) a échoué en ${c.ms()} ms", t)
+            retryAdvice(s.name, "Échec : ${t.message ?: t.javaClass.simpleName}")
+        }
     }
 
     // ================================================================ aides
