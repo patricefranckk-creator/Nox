@@ -54,7 +54,8 @@ class Skills(private val ctx: Context, private val library: Library) {
     /** Banc d'essai : les outils sont notés mais pas exécutés (sauf ceux sans effet : calcul, heure). */
     @Volatile var dryRun = false
     val dryCalls = java.util.concurrent.CopyOnWriteArrayList<String>()
-    private val SAFE_IN_TEST = setOf("calculer", "heure_date")
+    /** Outils qui ne font que lire : le banc d'essai les exécute pour de vrai (rien n'est modifié). */
+    private val SAFE_IN_TEST = setOf("calculer", "heure_date", "internet", "bibliotheque")
 
     private val main = Handler(Looper.getMainLooper())
     val memory = LongMemory(ctx)
@@ -344,7 +345,7 @@ class Skills(private val ctx: Context, private val library: Library) {
         },
 
         Skill("internet", "Recherche sur internet",
-            "Recherche sur internet (quand on le demande, ou info récente).",
+            "Recherche sur internet : actualité, météo, ou quand on le demande. Jamais pour la culture générale.",
             obj("requete" to str(""), required = listOf("requete"))) { p ->
             val q = p.optString("requete").trim()
             require(q.isNotEmpty()) { "requête vide" }

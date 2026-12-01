@@ -69,7 +69,7 @@ class Bench(private val a: MainActivity) {
     private fun sections(min: Int) = Check("au moins $min intertitres") {
         it.lines().count { l -> val t = l.trim(); t.startsWith("#") || (t.startsWith("**") && t.length < 90) || (t.endsWith(":") && t.length in 4..70) } >= min
     }
-    private fun complete() = Check("réponse terminée (pas coupée)") { it.trim().let { t -> t.isNotEmpty() && (t.last() in ".!?»)…*" || t.lines().last().trim().let { l -> Regex("^\\s*(?:[-•*]|\\d+[.)])").containsMatchIn(l) || l.endsWith(":") }) } }
+    private fun complete() = Check("réponse terminée (pas coupée)") { it.trim().let { t -> t.isNotEmpty() && (t.last() in ".!?»)…*}`" || t.lines().last().trim().let { l -> Regex("^\\s*(?:[-•*]|\\d+[.)])").containsMatchIn(l) || l.endsWith(":") }) } }
     private fun noLeak() = Check("pas de code d'outil affiché") { !Regex("<\\|\"\\|>|^\\s*\\w+\\{\\w+:").containsMatchIn(it) }
 
     private fun short(n: Int = 400) = Check("réponse courte (≤ $n car.)") { it.trim().length <= n }
@@ -132,6 +132,11 @@ class Bench(private val a: MainActivity) {
         Case("outil", "Rappelle-moi d'appeler maman dans 20 minutes.", listOf(noLeak()), tool = "rappel", args = "maman" to "maman"),
         Case("outil", "Retiens que je préfère le thé au café.", listOf(noLeak()), tool = "memoire", args = "thé" to "the"),
         Case("outil", "Cherche sur internet qui a gagné le dernier Tour de France.", listOf(noLeak()), tool = "internet", args = "Tour de France" to "tour de france"),
+
+        Case("fidélité", "Recopie exactement cette phrase, sans rien ajouter : Le colis n° 4817 arrive le 23/12 à 16 h 45.",
+            listOf(has("4817", "\\b4817\\b"), has("23/12", "\\b23/12\\b"), has("16 h 45", "\\b16\\s?h\\s?45\\b"))),
+        Case("fidélité", "Recopie exactement, sans rien ajouter : rendez-vous le 14 mars 2027 à 9 h 05, code 30 571.",
+            listOf(has("14 mars 2027", "\\b14 mars 2027\\b"), has("9 h 05", "\\b9\\s?h\\s?05\\b"), has("30 571", "\\b30\\s?571\\b"))),
 
         Case("applis", "Ouvre WhatsApp.", listOf(noLeak()), tool = "ouvrir", args = "WhatsApp" to "whatsapp"),
         Case("applis", "Ouvre l'appareil photo.", listOf(noLeak()), tool = "ouvrir", args = "appareil photo" to "photo|camera"),
@@ -404,7 +409,28 @@ class Bench(private val a: MainActivity) {
         NoxLog.d("BANC", "Mémoire de travail remise à zéro entre deux questions")
     }
 
+    /**
+     * Ce que Nox fait de la phrase avant Gemma, dans le même ordre que l'aiguillage réel :
+     * l'outil ou la phrase spéciale qui s'en charge, ou null si elle part au modèle.
+     */
+    private fun shortcut(q: String): String? {
+        val hour = java.util.Calendar.getInstance().get(java.util.Calendar.HOUR_OF_DAY)
+        Intents.detect(q, hour)?.kind?.let { k -> return when (k) { Intents.REMEMBER -> "memoire"; else -> "phrase spéciale « $k »" } }
+        if (Cloud.imageRequest(q) != null) return "dessin"
+        if (Router.timeAnswer(q) != null) return "heure_date"
+        if (a.prefs.skillsEnabled) Commands.matchAll(q)?.firstOrNull()?.let { return it.skill }
+        if (a.prefs.skillsEnabled) Commands.match(q)?.let { return it.skill }
+        if (a.prefs.webSearch && WebSearch.queryOf(q) != null) return "internet"
+        return null
+    }
+
     private fun ask(engine: LlmEngine, skills: Skills, c: Case): Result {
+        if (c.image == null && !c.bare) shortcut(c.q)?.let { by ->
+            val ok = by == c.tool
+            val failed = if (ok) emptyList() else listOf("pris en charge avant Gemma par « $by » (attendu ${c.tool?.let { "l'outil $it" } ?: "une réponse de Gemma"})")
+            NoxLog.i("BANC", "${if (ok) "✓" else "✗"} ${c.q.take(60)} · géré sans Gemma par $by")
+            return Result(c, "(géré directement par Nox, sans Gemma : $by)", ok, false, failed, 0, 0, listOf("$by(…)"))
+        }
         if (c.image != null && !engine.visionReady) return Result(c, "", false, true, listOf("vue désactivée ou modèle sans vision"), 0, 0, emptyList())
         val image = c.image?.invoke()
         val ctx = if (c.bare) "" else if (c.rag) a.library.search(c.q, k = 3).takeIf { it.isNotEmpty() }?.let { a.library.contextBlock(it) } else null
@@ -419,7 +445,7 @@ class Bench(private val a: MainActivity) {
                 override fun onChunk(text: String) { if (first == 0L) first = System.currentTimeMillis() - start; sb.append(text) }
                 override fun onDone(stats: String) = latch.countDown()
                 override fun onError(msg: String) { sb.append("\n⚠ ").append(msg); latch.countDown() }
-            }, image = image, context = ctx)
+            }, image = image, context = ctx, hint = if (c.bare) null else Intents.toolHint(c.q))
         }
         val limit = start + (if (c.kind == "rédaction") 240_000 else 120_000)
         var finished = false
@@ -462,7 +488,7 @@ class Bench(private val a: MainActivity) {
         report.append("Nox ${AppInfo.version(a)} · build ${AppInfo.build(a)} · commit ${AppInfo.commit(a)}\n")
         report.append("${Build.MANUFACTURER} ${Build.MODEL} · Android ${Build.VERSION.RELEASE} (API ${Build.VERSION.SDK_INT})\n")
         report.append("Lancé le ${SimpleDateFormat("dd/MM/yyyy HH:mm:ss", Locale.FRANCE).format(Date())}\n")
-        report.append("Modèle ${engine.modelLabel} · ${engine.backendLabel} · contexte ${a.prefs.contextTokens} jetons · vue ${if (engine.visionReady) "oui" else "non"} · température ${a.prefs.temperature}\n")
+        report.append("Modèle ${engine.modelLabel} · ${engine.backendLabel} · turbo MTP ${if (a.prefs.turbo) "oui" else "non"} · contexte ${a.prefs.contextTokens} jetons · vue ${if (engine.visionReady) "oui" else "non"} · température ${a.prefs.temperature}\n")
         report.append("${previous()}\n\n")
     }
 
@@ -560,7 +586,7 @@ class Bench(private val a: MainActivity) {
         val h = history()
         h.put(JSONObject().put("build", AppInfo.build(a)).put("model", a.engine.modelLabel).put("backend", a.engine.backendLabel)
             .put("ok", ok).put("n", n).put("harness", "$hOk/$hN").put("ttft", median).put("kinds", kinds)
-            .put("version", VERSION).put("bits", bits).put("at", System.currentTimeMillis()))
+            .put("turbo", a.prefs.turbo).put("version", VERSION).put("bits", bits).put("at", System.currentTimeMillis()))
         val keep = JSONArray()
         for (i in maxOf(0, h.length() - 30) until h.length()) keep.put(h.get(i))
         a.prefs.benchHistory = keep.toString()
@@ -601,7 +627,7 @@ class Bench(private val a: MainActivity) {
 
     companion object {
         /** Numéro de la série de questions : les scores ne se comparent qu'à série égale. */
-        private const val VERSION = 4
+        private const val VERSION = 5
 
         /** Dernier score, pour le diagnostic. */
         fun last(prefs: Prefs): String = try {

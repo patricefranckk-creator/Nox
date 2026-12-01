@@ -324,12 +324,37 @@ class Diagnostic(private val a: MainActivity) {
             }
             if (answer.contains("<think", true) || answer.contains("```tool", true)) c.warn("Balises internes visibles dans la réponse")
         }
-        c.line("Les deux questions de test restent dans le contexte du modèle (pas dans ton fil) : « Nouvelle conversation » repart de zéro.")
+        if (!cancelled) fidelity(c, en)
+        c.line("Les questions de test restent dans le contexte du modèle (pas dans ton fil) : « Nouvelle conversation » repart de zéro.")
         val medTtft = ttfts.sorted().getOrNull(ttfts.size / 2) ?: -1
         if (medTtft > 6000) c.warn("Plus de 6 s avant le premier mot")
         val avgTps = if (tps.isEmpty()) 0.0 else tps.average()
         if (avgTps in 0.1..4.0) c.warn("Vitesse faible (< 4 tok/s)")
         c.summary = "$passed/${prompts.size} réponses justes · 1er mot ${medTtft} ms · ${"%.1f".format(Locale.FRANCE, avgTps)} tok/s"
+    }
+
+    /** Faux quand Gemma abîme des chiffres en recopiant une phrase (vu sur le banc du 01/12 avec le turbo MTP). */
+    @Volatile private var digitsOk: Boolean? = null
+
+    /** Recopie mot pour mot d'une phrase pleine de chiffres : détecte les jetons perdus ou doublés à la génération. */
+    private fun fidelity(c: Check, en: LlmEngine) {
+        val target = "Le colis 4817 arrive le 23/12 à 16 h 45, code 30 571."
+        val latch = CountDownLatch(1)
+        val sb = StringBuilder()
+        main.post {
+            en.send("Recopie exactement cette phrase, sans rien ajouter : $target", emptyList(), object : LlmEngine.StreamListener {
+                override fun onChunk(text: String) { sb.append(text) }
+                override fun onDone(stats: String) { latch.countDown() }
+                override fun onError(msg: String) { latch.countDown() }
+            }, context = "")
+        }
+        if (!latch.await(60, TimeUnit.SECONDS)) { main.post { en.stop() }; return }
+        val got = sb.toString().trim()
+        val parts = listOf("4817", "23/12", "16 h 45", "30 571")
+        val missing = parts.filter { !got.replace('\u202f', ' ').replace('\u00a0', ' ').contains(it) }
+        digitsOk = missing.isEmpty()
+        c.line("Recopie de chiffres : « ${got.take(120)} » → ${if (missing.isEmpty()) "fidèle" else "abîmée (${missing.joinToString()})"} · turbo MTP ${oui(Nox.prefs.turbo)}")
+        if (missing.isNotEmpty()) c.warn("Gemma abîme des chiffres en recopiant${if (Nox.prefs.turbo) " : essaie sans le turbo MTP" else ""}")
     }
 
     private fun math(c: Check) {
@@ -687,7 +712,7 @@ class Diagnostic(private val a: MainActivity) {
         val tools = prompt.substringAfter("[Outils décrits à Gemma]", "").length
         val rules = prompt.length - persona - tools
         val ctx = Nox.prefs.contextTokens
-        fun tok(chars: Int) = chars / 3
+        fun tok(chars: Int) = (chars / LlmEngine.CHARS_PER_TOKEN).toInt()
         val pct = tok(prompt.length) * 100 / ctx.coerceAtLeast(1)
         c.line("Personnalité : $persona car. (≈${tok(persona)} jetons)")
         c.line("Règles, date, souvenirs : $rules car. (≈${tok(rules)} jetons)")
@@ -711,11 +736,13 @@ class Diagnostic(private val a: MainActivity) {
         if ((counts["appels d'outil écrits en texte"] ?: 0) + (counts["appels d'outil mal formés rattrapés"] ?: 0) > 2)
             tips += "Gemma écrit souvent ses appels d'outil en texte : envoie-moi ce diagnostic, je simplifierai la description des outils concernés."
         val turns = NoxLog.turns()
-        val voice = turns.filter { it.mode != "texte" }.map { it.ttftMs }.sorted()
-        if (voice.isNotEmpty() && voice[voice.size / 2] > 2500) tips += "En vocal, le 1er mot arrive en ${voice[voice.size / 2]} ms (médiane) : une consigne plus courte en vocal aiderait."
+        if (digitsOk == false) tips += if (Nox.prefs.turbo) "Gemma abîme des chiffres (heures, calculs, dates) : désactive « Turbo MTP » dans les réglages et relance le banc pour comparer."
+            else "Gemma abîme des chiffres même sans turbo : envoie-moi ce diagnostic."
+        val text = turns.filter { it.mode == "texte" }.map { it.ttftMs }.sorted()
+        if (text.isNotEmpty() && text[text.size / 2] > 2500) tips += "Le 1er mot arrive en ${text[text.size / 2]} ms (médiane) : une consigne plus courte aiderait."
         val ragSlow = turns.filter { it.ragMs > 800 }
         if (ragSlow.size >= 3) tips += "La recherche dans les fiches prend plus de 0,8 s sur ${ragSlow.size} tours : la bibliothèque gagnerait à être allégée ou indexée autrement."
-        val prompt = en.promptPreview().length / 3
+        val prompt = (en.promptPreview().length / LlmEngine.CHARS_PER_TOKEN).toInt()
         if (prompt * 100 / Nox.prefs.contextTokens.coerceAtLeast(1) >= 30) tips += "La consigne de Gemma est longue (≈$prompt jetons) : on peut l'élaguer ensemble."
         try {
             val h = JSONArray(Nox.prefs.benchHistory)

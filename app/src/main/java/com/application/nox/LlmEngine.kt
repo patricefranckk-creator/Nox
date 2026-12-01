@@ -237,6 +237,8 @@ class LlmEngine(
         val now = SimpleDateFormat("EEEE d MMMM yyyy, HH:mm", Locale.FRANCE).format(Date())
         val sb = StringBuilder(prefs.persona.trim())
         sb.append("\n\nNous sommes le ").append(now).append('.')
+        // Banc du 01/12 (3) : Gemma finissait presque chaque réponse par « Est-ce que tu veux que je fasse autre chose »
+        sb.append(" Ne termine pas tes réponses par « veux-tu autre chose ? » ni par une question de relance.")
         if (prefs.userName.isNotBlank()) sb.append(" Ton interlocuteur s'appelle ").append(prefs.userName.trim()).append('.')
         // Banc du 01/12 : sans ces deux règles, Gemma demandait « ton formel ou décontracté ? » au lieu d'écrire le mail
         // Banc du 01/12 (2) : textes sans intertitres ni listes, précédés de bavardage, trop longs ou coupés
@@ -244,7 +246,7 @@ class LlmEngine(
             .append("avec des choix raisonnables : commence directement par le texte, sans phrase d'introduction. ")
             .append("Un texte rédigé s'affiche à l'écran : là, le markdown est permis (intertitres ##, listes à tirets, gras) quand on demande ")
             .append("des intertitres, des points, des étapes ou une liste. Respecte exactement le nombre d'éléments, de paragraphes ou de mots demandé, ")
-            .append("et termine toujours le texte. Ensuite, une seule courte phrase pour proposer d'ajuster. ")
+            .append("et termine toujours le texte. ")
             .append("Pour une énigme ou un raisonnement, réfléchis brièvement puis donne la réponse.")
         if (withSkills) {
             // Banc du 01/12 : « tout passe par l'outil » faisait chercher « Les Misérables » dans les fiches et calculer la Bastille
@@ -477,7 +479,7 @@ class LlmEngine(
             val think = ThinkFilter()
             val leak = LeakedCallFilter(skills.all.associate { s ->
                 s.name to (s.params.optJSONArray("required")?.optString(0)?.takeIf { it.isNotEmpty() } ?: s.params.optJSONObject("properties")?.keys()?.asSequence()?.firstOrNull())
-            })
+            }, skills.all.associate { s -> s.name to (s.params.optJSONObject("properties")?.keys()?.asSequence()?.toSet() ?: emptySet()) })
             val suggest = if (prefs.suggestions) SuggestFilter() else null
             try {
                 conv.sendMessageAsync(msg, object : MessageCallback {
@@ -572,7 +574,7 @@ class LlmEngine(
         val raw = Regex("(<\\|tool_call>)?call:[\\s\\S]*?(<tool_call\\|>|$)").find(msg.substringAfter("full response:", msg))?.value ?: return false
         val f = LeakedCallFilter(skills.all.associate { s ->
             s.name to (s.params.optJSONArray("required")?.optString(0)?.takeIf { it.isNotEmpty() } ?: s.params.optJSONObject("properties")?.keys()?.asSequence()?.firstOrNull())
-        })
+        }, skills.all.associate { s -> s.name to (s.params.optJSONObject("properties")?.keys()?.asSequence()?.toSet() ?: emptySet()) })
         f.feed(raw); f.finish()
         val (name, args) = f.call ?: return false
         val out = try { skills.invoke(name, args) } catch (e: Throwable) { "Je n'ai pas pu utiliser l'outil $name : ${e.message}" }
@@ -775,7 +777,7 @@ class ThinkFilter {
  * (ex. « calculer{expression:<|"|>7 * 8<|"|>} » ou « calculer(expression: "7 * 8") ») : rien n'est affiché,
  * l'outil est exécuté à la fin.
  */
-class LeakedCallFilter(private val firstParam: Map<String, String?>) {
+class LeakedCallFilter(private val firstParam: Map<String, String?>, private val known: Map<String, Set<String>> = emptyMap()) {
     private val names = firstParam.keys
     private companion object { const val TAG = "<|tool_call>" }
     private val head = StringBuilder()
@@ -821,6 +823,8 @@ class LeakedCallFilter(private val firstParam: Map<String, String?>) {
         // « calculer(7 * 8) » : une seule valeur sans nom → premier paramètre de l'outil
         val bare = body.trim().trim('"', '\'')
         if (args.length() == 0 && bare.isNotEmpty()) firstParam[name]?.let { args.put(it, bare) }
+        // le modèle ajoute parfois des clés inventées (« value » avec une réponse imaginée) : on ne garde que celles de l'outil
+        known[name]?.let { keys -> args.keys().asSequence().toList().filter { it !in keys }.forEach { args.remove(it) } }
         call = name to args
         return null
     }
