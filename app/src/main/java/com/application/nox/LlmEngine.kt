@@ -468,6 +468,7 @@ class LlmEngine(
                 return@run
             }
             charsInContext += approxChars
+            stopRequested = false
             skills.callsThisTurn.set(0)
             skills.lastResult = null
             inference?.release()
@@ -535,7 +536,12 @@ class LlmEngine(
                         charsInContext += chars
                         busy = false
                         inference?.release()
-                        if (throwable is CancellationException) {
+                        if (throwable is CancellationException && !stopRequested && !retried && chars == 0) {
+                            // banc du 02/12 : après une mémoire pleine, chaque question était annulée d'office jusqu'à la photo suivante
+                            NoxLog.w("GEN", "Annulation que personne n'a demandée : conversation recréée et question renvoyée")
+                            busy = true
+                            worker.execute { submitNow(msg, approxChars, transcript, history, l, mode, retried = true) }
+                        } else if (throwable is CancellationException) {
                             NoxLog.i("GEN", "Génération interrompue après $chars caractères")
                             post { l.onDone("interrompu") }
                         } else if (!retried && chars == 0 && isContextFull(throwable)) {
@@ -616,7 +622,11 @@ class LlmEngine(
         return String.format(Locale.FRANCE, "%.1f s avant 1er mot · ≈%.0f tok/s · %s", ttft, tps, backendLabel)
     }
 
+    /** Vrai quand l'arrêt vient de nous (bouton, banc) : sinon une annulation est un accident du moteur. */
+    @Volatile private var stopRequested = false
+
     fun stop() {
+        stopRequested = true
         try { conversation?.cancelProcess() } catch (_: Throwable) {}
     }
 

@@ -41,6 +41,8 @@ object Intents {
     private val INTERP = Regex("^(?:(?:active|activer|lance|lancer|demarre|demarrer|passe|passer|mets|mettre)(?:[- ]toi)?(?: en| le)? )?(?:le )?(?:mode )?(?:interprete|traducteur|traduction simultanee|mode traduction)\\b(.*)$")
     private val INTERP_END = Regex("^(?:fin|stop|stoppe|arrete|arreter|quitte|quitter|termine|terminer|sors|sortir|coupe|couper|desactive|desactiver)(?: (?:du|le|de|la))? (?:mode )?(?:interprete|traducteur|traduction)\\b.*$")
     private val NOTE_RX = Regex("^(?:note|notes|nouvelle note|prends? (?:une |en )?note|prendre (?:une |en )?note|ecris une note|fais une note|note bien|note ca|note-moi)(?: que| ceci| bien)?\\s*[:,\\-]?\\s+(.+)$")
+    /** « note dans ma liste de courses : … » vise une liste, pas une note de la bibliothèque. */
+    private val LIST_TARGET = Regex("\\b(?:dans|sur|a) (?:ma|la|mes|les) listes?\\b")
     private val NOTES_FIND_RX = Regex("^(?:qu'est-ce que |qu'est ce que |qu'ai-je |quoi )?(?:j'ai note|ai-je note|j'avais note|mes notes|ma note|les notes)(?: (?:sur|a propos de|a propos d'|au sujet de|au sujet d'|concernant|pour|de|du|d'|des))? ?(.*)$")
     private val KEEP = Regex("\\b(?:retiens|retenir|garde|garder|memorise|memoriser|enregistre|enregistrer|sauvegarde|sauvegarder|ajoute|ajouter|mets|mettre)(?:[- ]moi| bien)? (?:cette|ces|la|les|ce) (?:page|pages|resultat|resultats|recherche|site|sites|article|articles)\\b(?: (?:web|internet))?(?: (?:dans|a) (?:la|ma) bibliotheque)?$")
 
@@ -83,7 +85,7 @@ object Intents {
             return Hit(ASK_ONLINE, original(raw, full, p + lead, g.range.first, g.value))
         }
         NOTES_FIND_RX.matchEntire(f)?.let { m -> return Hit(NOTES_FIND, original(raw, full, p + lead, m.groups[1]!!.range.first, m.groupValues[1])) }
-        NOTE_RX.matchEntire(f)?.let { m -> return Hit(NOTE, original(raw, full, p + lead, m.groups[1]!!.range.first, m.groupValues[1])) }
+        NOTE_RX.matchEntire(f)?.takeIf { !LIST_TARGET.containsMatchIn(f) }?.let { m -> return Hit(NOTE, original(raw, full, p + lead, m.groups[1]!!.range.first, m.groupValues[1])) }
         return null
     }
 
@@ -114,12 +116,20 @@ object Intents {
         "musique" to Regex("\\b(?:musique|chanson|morceau|playlist|album)\\b"),
         "notifications" to Regex("\\b(?:notifications?|qui m'a ecrit|messages? recus?|nouveaux messages)\\b"),
         "ecran" to Regex("\\b(?:sur l'ecran|a l'ecran|clique|appuie sur|fais defiler|tape sur)\\b"),
-        "partager" to Regex("\\b(?:partage|partager)\\b"),
+        "partager" to Regex("\\b(?:partage|partager|copie)\\b"),
     )
+
+    /**
+     * Demande d'écrire ou de recopier un texte : aucun indice d'outil (banc du 02/12 : « recopie… rendez-vous » partait
+     * dans l'agenda, « écris un SMS » envoyait le SMS, « donne une liste » créait une liste de notes).
+     */
+    private val WRITING = Regex("^(?:nox[ ,]+)?(?:(?:est-ce que )?tu peux |peux-tu )?(?:recopie|redige|ecris (?:un|une|des|moi)|donne|fais (?:un|une|moi)|propose|invente|explique|traduis|resume|corrige|reformule|raconte)\\b")
 
     /** Outil le plus probable pour un message (indice glissé au petit modèle), ou null. */
     fun toolHint(text: String): String? {
         val f = Text.fold(text.replace('’', '\''))
+        if (WRITING.containsMatchIn(f.trim())) return null
+        if (f.trim().startsWith("copie")) return "partager"
         val found = HINTS.filter { it.second.containsMatchIn(f) }.map { it.first }
         return found.singleOrNull()
     }

@@ -28,6 +28,8 @@ fun testIntents(): Int {
         if (!ok) bad++
         println("${if (ok) "✓" else "✗"} %-58s → %s".format("$text (${hour}h)", got?.let { "${it.kind} « ${it.arg} »" } ?: "rien"))
     }
+    val list = Intents.detect("Note dans ma liste de courses : beurre et farine", 10)?.kind
+    if (list != null) { bad++; println("✗ « note dans ma liste de courses » pris pour une note : $list") }
     val n = Intents.detect("Nox, prends une note : le code du portail est changé", 10)?.arg
     if (n != "le code du portail est changé") { bad++; println("✗ texte de note : « $n »") }
     val l = Intents.detect("Mode interprète espagnol", 10)?.arg
@@ -41,7 +43,9 @@ fun testIntents(): Int {
         "La capitale de la France est Paris." to false, "Mes connaissances s'arrêtent en 2024." to true)
     for ((t, want) in unsure) if (Intents.uncertain(t) != want) { bad++; println("✗ incertitude « $t » → ${!want}") }
     val hints = listOf("Qu'est-ce que j'ai comme rendez-vous jeudi ?" to "agenda", "Envoie un message à Julie pour lui dire que j'arrive" to "contacter",
-        "Raconte-moi une histoire" to null, "Comment aller à Lourdes ?" to "itineraire")
+        "Raconte-moi une histoire" to null, "Comment aller à Lourdes ?" to "itineraire",
+        "Recopie exactement : rendez-vous le 14 mars à 9 h" to null, "Écris un SMS de deux phrases pour ma sœur" to null,
+        "Donne une liste de 5 idées d'activités" to null, "Copie ce texte : rendez-vous à 18 h" to "partager")
     for ((t, want) in hints) if (Intents.toolHint(t) != want) { bad++; println("✗ indice d'outil « $t » → ${Intents.toolHint(t)} (attendu $want)") }
     val chains = listOf("Mets un minuteur de 5 minutes et allume la lampe" to 2, "Ajoute du pain et du lait à la liste de courses" to 0,
         "Ouvre WhatsApp et écris à Paul" to 0, "Allume la lampe, puis mets le volume à 50" to 2)
