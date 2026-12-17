@@ -1,13 +1,18 @@
 package com.application.nox
 
 import android.app.ActivityManager
-import android.app.DownloadManager
 import android.content.Context
 import android.net.Uri
 import android.os.Handler
 import android.os.Looper
+import android.os.PowerManager
 import android.provider.OpenableColumns
 import java.io.File
+import java.io.FileOutputStream
+import java.io.IOException
+import java.net.HttpURLConnection
+import java.net.URL
+import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.Executors
 
 /** Catalogue, téléchargement et import des modèles .litertlm. */
@@ -26,22 +31,32 @@ class ModelStore(private val ctx: Context) {
         val maxCtx: Int = 8192,
         /** Taille minimale pour considérer le fichier complet. */
         val minBytes: Long = (sizeBytes * 0.9).toLong(),
+        /** La dernière version publiée par Google, quand elle diffère de [url] (à essayer, gardée à part). */
+        val latestUrl: String? = null,
     )
+
+    /*
+     * Les liens pointent sur une version précise du fichier, celle que le moteur de Nox lit : le 14/12/2026,
+     * Google a remplacé les Gemma 4 par une version réorganisée (poids externalisés) que le moteur d'alors
+     * refusait (« Failed to create engine »). La dernière version reste à essayer à part (latestUrl).
+     */
 
     val catalog = listOf(
         Spec(
             "gemma4-e2b", "Gemma 4 E2B  ·  recommandé",
             "gemma-4-E2B-it.litertlm",
-            "https://huggingface.co/litert-community/gemma-4-E2B-it-litert-lm/resolve/main/gemma-4-E2B-it.litertlm",
+            "https://huggingface.co/litert-community/gemma-4-E2B-it-litert-lm/resolve/0cf3bf1bda4b23e529296ca85ea8ba97807e027c/gemma-4-E2B-it.litertlm",
             2_588_147_712L,
             "Le meilleur équilibre pour ton Snapdragon 6 Gen 4 et 8 Go : rapide sur GPU, turbo MTP, très bon français.",
+            latestUrl = "https://huggingface.co/litert-community/gemma-4-E2B-it-litert-lm/resolve/main/gemma-4-E2B-it.litertlm",
         ),
         Spec(
             "gemma4-e4b", "Gemma 4 E4B  ·  puissance max",
             "gemma-4-E4B-it.litertlm",
-            "https://huggingface.co/litert-community/gemma-4-E4B-it-litert-lm/resolve/main/gemma-4-E4B-it.litertlm",
-            3_650_000_000L,
+            "https://huggingface.co/litert-community/gemma-4-E4B-it-litert-lm/resolve/f254b5ba6e36f7d89cc7892e268e9877bc20f0a0/gemma-4-E4B-it.litertlm",
+            3_659_530_240L,
             "Nettement plus intelligent, environ 2× plus lent. Ferme les autres applis : la RAM sera juste.",
+            latestUrl = "https://huggingface.co/litert-community/gemma-4-E4B-it-litert-lm/resolve/main/gemma-4-E4B-it.litertlm",
         ),
     )
 
@@ -52,21 +67,20 @@ class ModelStore(private val ctx: Context) {
     val embedSpec = Spec(
         "embeddinggemma2", "EmbeddingGemma 2  ·  mémoire sémantique",
         "embeddinggemma-2-740m.litertlm",
-        "https://huggingface.co/litert-community/embeddinggemma-2-740m-litert-lm/resolve/main/embeddinggemma-2-740m.litertlm",
+        "https://huggingface.co/litert-community/embeddinggemma-2-740m-litert-lm/resolve/8e39b14c46793eb93dbcda2aa21c6c7bf9779689/embeddinggemma-2-740m.litertlm",
         485_000_000L,
         minBytes = 120_000_000L,
         pitch = "Fait chercher Nox par le sens dans tes notes, documents et anciennes conversations (« dentiste » retrouve « RDV Dr Martin »). Sans lui, la recherche se fait par mots-clés.",
     )
 
-    fun embedFile(): File? = fileFor(embedSpec).takeIf { isInstalled(embedSpec) && activeDownloadId(embedSpec) < 0 }
+    fun embedFile(): File? = fileFor(embedSpec).takeIf { isInstalled(embedSpec) && downloadOf(embedSpec)?.active != true }
 
-    fun specForFile(name: String): Spec? = catalog.firstOrNull { it.file == name }
+    fun specForFile(name: String): Spec? = catalog.firstOrNull { it.file == name || latestFileOf(it) == name }
 
     private fun isEmbedding(name: String) = name.lowercase().contains("embedding")
 
     private val main = Handler(Looper.getMainLooper())
     private val io = Executors.newSingleThreadExecutor()
-    private val dm = ctx.getSystemService(DownloadManager::class.java)
 
     fun dir(): File = (ctx.getExternalFilesDir("models") ?: File(ctx.filesDir, "models")).apply { mkdirs() }
 
@@ -85,17 +99,7 @@ class ModelStore(private val ctx: Context) {
     }
 
     /** Fichiers en cours de téléchargement (catalogue + liens perso) : jamais proposés tant qu'incomplets. */
-    fun downloadingFiles(): Set<String> {
-        val out = HashSet<String>()
-        (catalog + embedSpec).forEach { if (activeDownloadId(it) >= 0) out += it.file }
-        customDownloads().forEach { (file, id) -> if (isActive(id)) out += file }
-        return out
-    }
-
-    private fun isActive(id: Long): Boolean {
-        val st = statusOf(id)?.first ?: return false
-        return st == DownloadManager.STATUS_RUNNING || st == DownloadManager.STATUS_PENDING || st == DownloadManager.STATUS_PAUSED
-    }
+    fun downloadingFiles(): Set<String> = downloads.filterValues { it.dl.active }.keys.toSet()
 
     fun totalRamGb(): Double {
         val mi = ActivityManager.MemoryInfo()
@@ -107,101 +111,182 @@ class ModelStore(private val ctx: Context) {
 
     // ----------------------------------------------------------- téléchargement
 
-    fun download(s: Spec): Long {
-        val prefs = ctx.getSharedPreferences("nox_dl", Context.MODE_PRIVATE)
-        val old = prefs.getLong(s.id, -1)
-        if (old >= 0 && statusOf(old)?.first in setOf(DownloadManager.STATUS_RUNNING, DownloadManager.STATUS_PENDING, DownloadManager.STATUS_PAUSED)) {
-            return old
+    /**
+     * Un téléchargement mené par Nox lui-même (et non plus par le gestionnaire d'Android, qui restait
+     * « En attente » sur Honor) : vraie progression, reprise après une coupure, erreur exacte.
+     * Le fichier s'écrit en « .part » et ne prend son vrai nom qu'une fois complet.
+     */
+    class Dl(val file: String, val url: String, val minBytes: Long) {
+        @Volatile var state = ST_PENDING
+        @Volatile var got = 0L
+        @Volatile var total = -1L
+        @Volatile var error: String? = null
+        @Volatile var cancelled = false
+        val active get() = state == ST_PENDING || state == ST_RUNNING || state == ST_PAUSED
+    }
+
+    fun download(s: Spec) = start(s.file, s.url, s.minBytes, custom = false)
+
+    /** Le téléchargement en cours (ou terminé en échec) d'un modèle du catalogue, ou null. */
+    fun downloadOf(s: Spec): Dl? = downloads[s.file]?.takeIf { !it.custom }?.dl
+
+    fun cancel(s: Spec) = cancelFile(s.file)
+
+    /** Octets déjà reçus d'un téléchargement interrompu (fichier « .part »), repris au prochain lancement. */
+    fun partialBytes(s: Spec): Long = File(dir(), s.file + PART).length()
+
+    private fun start(file: String, url: String, minBytes: Long, custom: Boolean): Dl {
+        downloads[file]?.dl?.takeIf { it.active }?.let { return it }
+        val dl = Dl(file, url, minBytes)
+        downloads[file] = Entry(dl, custom)
+        pool.execute { run(dl) }
+        return dl
+    }
+
+    private fun cancelFile(file: String) {
+        downloads.remove(file)?.dl?.let { it.cancelled = true }
+        File(dir(), file + PART).delete()
+    }
+
+    private fun run(dl: Dl) {
+        val part = File(dir(), dl.file + PART)
+        val out = File(dir(), dl.file)
+        val lock = ctx.getSystemService(PowerManager::class.java)
+            .newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "Nox:telechargement")
+        lock.acquire(4 * 60 * 60 * 1000L)
+        val clock = NoxLog.chrono()
+        NoxLog.i("MODELES", "Téléchargement de ${dl.file} · ${dl.url}")
+        try {
+            var failures = 0
+            while (!dl.cancelled) {
+                var conn: HttpURLConnection? = null
+                try {
+                    val from = part.length()
+                    conn = (URL(dl.url).openConnection() as HttpURLConnection).apply {
+                        instanceFollowRedirects = true
+                        connectTimeout = 20_000
+                        readTimeout = 30_000
+                        setRequestProperty("User-Agent", "Nox")
+                        if (from > 0) setRequestProperty("Range", "bytes=$from-")
+                    }
+                    val code = conn.responseCode
+                    if (code == 416 && from > 0) break
+                    if (code != 200 && code != 206) {
+                        fail(dl, httpMessage(code))
+                        return
+                    }
+                    val resume = code == 206
+                    if (!resume) part.delete()
+                    val len = conn.contentLengthLong
+                    dl.got = if (resume) from else 0L
+                    dl.total = if (len > 0) dl.got + len else -1L
+                    dl.state = ST_RUNNING
+                    dl.error = null
+                    conn.inputStream.use { input ->
+                        FileOutputStream(part, resume).use { o ->
+                            val buf = ByteArray(1 shl 20)
+                            while (!dl.cancelled) {
+                                val r = input.read(buf)
+                                if (r < 0) break
+                                o.write(buf, 0, r)
+                                dl.got += r
+                            }
+                        }
+                    }
+                    break
+                } catch (e: IOException) {
+                    failures++
+                    if (failures > MAX_RETRIES) {
+                        fail(dl, "Connexion perdue (${e.message ?: e.javaClass.simpleName}). Touche « Reprendre » : le téléchargement repart là où il s'est arrêté.")
+                        return
+                    }
+                    val wait = minOf(60, 5 * failures)
+                    dl.state = ST_PAUSED
+                    dl.error = "Réseau coupé : nouvel essai dans $wait s"
+                    NoxLog.w("MODELES", "${dl.file} : coupure (${e.message}), essai $failures/$MAX_RETRIES dans $wait s")
+                    Thread.sleep(wait * 1000L)
+                } finally {
+                    conn?.disconnect()
+                }
+            }
+            if (dl.cancelled) {
+                part.delete()
+                NoxLog.i("MODELES", "Téléchargement de ${dl.file} annulé")
+                return
+            }
+            if (part.length() < dl.minBytes) {
+                part.delete()
+                fail(dl, "Fichier incomplet (${human(part.length())}) : réessaie.")
+                return
+            }
+            out.delete()
+            if (!part.renameTo(out)) {
+                fail(dl, "Le fichier n'a pas pu être enregistré.")
+                return
+            }
+            dl.state = ST_DONE
+            NoxLog.p("MODELES", "${dl.file} téléchargé : ${human(out.length())} en ${clock.ms() / 1000} s")
+        } catch (t: Throwable) {
+            fail(dl, t.message ?: t.javaClass.simpleName)
+        } finally {
+            if (lock.isHeld) lock.release()
         }
-        fileFor(s).delete()
-        val req = DownloadManager.Request(Uri.parse(s.url))
-            .setTitle("Nox · ${s.title.substringBefore("  ")}")
-            .setDescription("Cerveau local de Nox")
-            .setNotificationVisibility(DownloadManager.Request.VISIBILITY_VISIBLE_NOTIFY_COMPLETED)
-            .setDestinationInExternalFilesDir(ctx, "models", s.file)
-            .setAllowedOverMetered(true)
-            .setAllowedOverRoaming(false)
-        val id = dm.enqueue(req)
-        prefs.edit().putLong(s.id, id).apply()
-        return id
     }
 
-    fun activeDownloadId(s: Spec): Long {
-        val id = ctx.getSharedPreferences("nox_dl", Context.MODE_PRIVATE).getLong(s.id, -1)
-        if (id < 0) return -1
-        val st = statusOf(id)?.first ?: return -1
-        return if (st == DownloadManager.STATUS_RUNNING || st == DownloadManager.STATUS_PENDING || st == DownloadManager.STATUS_PAUSED) id else -1
+    private fun fail(dl: Dl, message: String) {
+        dl.state = ST_FAILED
+        dl.error = message
+        NoxLog.e("MODELES", "Téléchargement de ${dl.file} raté : $message")
     }
 
-    fun cancel(s: Spec) {
-        val id = activeDownloadId(s)
-        if (id >= 0) dm.remove(id)
-    }
-
-    /** (statut, octets reçus, total) */
-    fun statusOf(id: Long): Triple<Int, Long, Long>? {
-        dm.query(DownloadManager.Query().setFilterById(id))?.use { c ->
-            if (!c.moveToFirst()) return null
-            val st = c.getInt(c.getColumnIndexOrThrow(DownloadManager.COLUMN_STATUS))
-            val got = c.getLong(c.getColumnIndexOrThrow(DownloadManager.COLUMN_BYTES_DOWNLOADED_SO_FAR))
-            val tot = c.getLong(c.getColumnIndexOrThrow(DownloadManager.COLUMN_TOTAL_SIZE_BYTES))
-            return Triple(st, got, tot)
-        }
-        return null
+    private fun httpMessage(code: Int): String = when (code) {
+        401, 403 -> "Accès refusé par Hugging Face (HTTP $code) : ce fichier demande un compte ou l'accord d'une licence sur le site."
+        404 -> "Fichier introuvable (HTTP 404) : lien invalide, ou modèle retiré ou renommé."
+        429 -> "Hugging Face limite les téléchargements (HTTP 429) : réessaie dans quelques minutes."
+        in 500..599 -> "Hugging Face ne répond pas (HTTP $code) : réessaie plus tard."
+        else -> "Téléchargement refusé (HTTP $code)."
     }
 
     // ----------------------------------------------------------- lien Hugging Face perso
 
-    private val customPrefs get() = ctx.getSharedPreferences("nox_dl_custom", Context.MODE_PRIVATE)
-
-    /** fichier → id DownloadManager */
-    fun customDownloads(): Map<String, Long> =
-        customPrefs.all.mapNotNull { (k, v) -> (v as? Long)?.let { k to it } }.toMap()
+    /** Téléchargements lancés depuis un lien : fichier → téléchargement. */
+    fun customDownloads(): Map<String, Dl> = downloads.filterValues { it.custom }.mapValues { it.value.dl }
 
     /**
      * Accepte un lien Hugging Face vers un .litertlm (page « blob » ou lien direct « resolve »).
+     * [saveAs] : nom du fichier enregistré (par défaut, celui du lien).
      * @return null si OK, sinon le message d'erreur.
      */
-    fun downloadUrl(raw: String): String? {
+    fun downloadUrl(raw: String, saveAs: String? = null): String? {
         var url = raw.trim()
         if (!url.startsWith("http")) url = "https://$url"
         url = url.substringBefore('?').substringBefore('#')
         if (url.contains("huggingface.co") && url.contains("/blob/")) url = url.replace("/blob/", "/resolve/")
-        val name = Uri.decode(url.substringAfterLast('/'))
+        val name = saveAs ?: Uri.decode(url.substringAfterLast('/'))
         if (!name.endsWith(".litertlm")) return "Le lien doit pointer vers un fichier .litertlm"
         if (name.contains('/') || name.startsWith(".")) return "Nom de fichier invalide"
-        val old = customPrefs.getLong(name, -1)
-        if (old >= 0 && isActive(old)) return "Ce fichier est déjà en cours de téléchargement"
-        File(dir(), name).delete()
-        val req = DownloadManager.Request(Uri.parse(url))
-            .setTitle("Nox · $name")
-            .setDescription("Modèle personnalisé")
-            .setNotificationVisibility(DownloadManager.Request.VISIBILITY_VISIBLE_NOTIFY_COMPLETED)
-            .setDestinationInExternalFilesDir(ctx, "models", name)
-            .setAllowedOverMetered(true)
-        val id = try { dm.enqueue(req) } catch (t: Throwable) { return "Lien refusé : ${t.message}" }
-        customPrefs.edit().putLong(name, id).apply()
+        if (downloads[name]?.dl?.active == true) return "Ce fichier est déjà en cours de téléchargement"
+        if (freeSpaceBytes() < 300_000_000L) return "Espace insuffisant"
+        start(name, url, 100_000_000L, custom = true)
         return null
     }
 
-    fun cancelCustom(file: String) {
-        val id = customPrefs.getLong(file, -1)
-        if (id >= 0) dm.remove(id)
-        customPrefs.edit().remove(file).apply()
-    }
+    fun cancelCustom(file: String) = cancelFile(file)
 
-    /** Oublie les téléchargements perso terminés (réussis ou échoués). Renvoie les échecs. */
-    fun pruneCustom(): List<String> {
-        val failed = mutableListOf<String>()
-        customDownloads().forEach { (file, id) ->
-            val st = statusOf(id)?.first
-            if (st == null || st == DownloadManager.STATUS_SUCCESSFUL || st == DownloadManager.STATUS_FAILED) {
-                if (st == DownloadManager.STATUS_FAILED) { failed += file; File(dir(), file).delete() }
-                customPrefs.edit().remove(file).apply()
-            }
+    /** Oublie les téléchargements perso terminés (réussis ou échoués). Renvoie les échecs : fichier → raison. */
+    fun pruneCustom(): List<Pair<String, String>> {
+        val failed = mutableListOf<Pair<String, String>>()
+        downloads.entries.filter { it.value.custom && !it.value.dl.active }.forEach { (file, e) ->
+            if (e.dl.state == ST_FAILED) failed += file to (e.dl.error ?: "erreur inconnue")
+            downloads.remove(file)
         }
         return failed
     }
+
+    /** Une version plus récente du fichier d'un modèle du catalogue, gardée à côté de la version compatible. */
+    fun latestFileOf(s: Spec): String = s.file.removeSuffix(".litertlm") + "-derniere.litertlm"
+
+    fun downloadLatest(s: Spec): String? = s.latestUrl?.let { downloadUrl(it, latestFileOf(s)) } ?: "Pas d'autre version pour ce modèle"
 
     // ----------------------------------------------------------- import
 
@@ -258,6 +343,20 @@ class ModelStore(private val ctx: Context) {
     fun delete(f: File) = f.delete()
 
     companion object {
+        const val ST_PENDING = 1
+        const val ST_RUNNING = 2
+        const val ST_PAUSED = 4
+        const val ST_DONE = 8
+        const val ST_FAILED = 16
+        private const val PART = ".part"
+        private const val MAX_RETRIES = 8
+
+        private class Entry(val dl: Dl, val custom: Boolean)
+
+        /** Survit à la fermeture de la fenêtre des modèles : un seul téléchargement par fichier. */
+        private val downloads = ConcurrentHashMap<String, Entry>()
+        private val pool = Executors.newFixedThreadPool(2)
+
         fun human(bytes: Long): String = when {
             bytes >= 1_000_000_000L -> String.format("%.2f Go", bytes / 1e9)
             bytes >= 1_000_000L -> String.format("%.0f Mo", bytes / 1e6)

@@ -1,7 +1,6 @@
 package com.application.nox
 
 import android.app.Activity
-import android.app.DownloadManager
 import android.content.Intent
 import android.os.Handler
 import android.os.Looper
@@ -80,7 +79,7 @@ class ModelsDialog(private val a: MainActivity) {
         val custom = store.customDownloads()
         if (custom.isNotEmpty()) {
             body.addView(a.sectionTitle("Téléchargements perso"))
-            custom.forEach { (file, id) -> body.addView(customCard(file, id)) }
+            custom.forEach { (file, dl) -> body.addView(customCard(file, dl)) }
         }
 
         body.addView(a.sectionTitle("Depuis un lien Hugging Face"))
@@ -122,22 +121,21 @@ class ModelsDialog(private val a: MainActivity) {
         val cpuTag = if (s.cpuOnly) " · CPU" else ""
         box.addView(a.text("${ModelStore.human(s.sizeBytes)}$cpuTag · ${s.pitch}", 13f, Ui.MUTED).apply { setPadding(0, a.dp(4), 0, a.dp(8)) })
 
-        val dlId = store.activeDownloadId(s)
+        val dl = store.downloadOf(s)
         when {
-            dlId >= 0 -> {
-                val st = store.statusOf(dlId)
-                val got = st?.second ?: 0L
-                val tot = (st?.third ?: -1L).takeIf { it > 0 } ?: s.sizeBytes
-                val pct = (got * 100 / tot).toInt()
+            dl != null && dl.active -> {
+                val tot = dl.total.takeIf { it > 0 } ?: s.sizeBytes
+                val pct = (dl.got * 100 / tot).toInt()
                 val pb = ProgressBar(a, null, android.R.attr.progressBarStyleHorizontal).apply {
                     max = 100; progress = pct
+                    isIndeterminate = dl.state == ModelStore.ST_PENDING
                     progressTintList = android.content.res.ColorStateList.valueOf(Ui.CYAN)
                 }
                 box.addView(pb, LinearLayout.LayoutParams(-1, a.dp(8)))
-                val label = when (st?.first) {
-                    DownloadManager.STATUS_PAUSED -> "En pause (réseau ?) · $pct %"
-                    DownloadManager.STATUS_PENDING -> "En attente…"
-                    else -> "Téléchargement · $pct % · ${ModelStore.human(got)} / ${ModelStore.human(tot)}"
+                val label = when (dl.state) {
+                    ModelStore.ST_PAUSED -> "${dl.error ?: "Réseau coupé"} · $pct %"
+                    ModelStore.ST_PENDING -> "Connexion à Hugging Face…"
+                    else -> "Téléchargement · $pct % · ${ModelStore.human(dl.got)} / ${ModelStore.human(tot)} · garde Nox ouvert"
                 }
                 box.addView(a.text(label, 12.5f, Ui.MUTED).apply { setPadding(0, a.dp(6), 0, a.dp(6)) })
                 box.addView(row(a.pillButton("Annuler", filled = false) { store.cancel(s); render() }))
@@ -157,47 +155,52 @@ class ModelsDialog(private val a: MainActivity) {
                 ))
             }
             else -> {
-                checkFinishedDownload(s)
-                box.addView(row(a.pillButton("Télécharger") {
-                    if (store.freeSpaceBytes() < s.sizeBytes + 300_000_000L) a.toast("Espace insuffisant")
-                    else { store.download(s); a.toast("Téléchargement lancé (visible dans les notifications)"); render() }
+                if (dl?.state == ModelStore.ST_FAILED) {
+                    box.addView(a.text("✖ ${dl.error}", 12.5f, Ui.MUTED).apply { setPadding(0, 0, 0, a.dp(8)) })
+                }
+                val already = store.partialBytes(s)
+                val label = if (already > 0) "Reprendre (${ModelStore.human(already)} déjà là)" else "Télécharger"
+                box.addView(row(a.pillButton(label) {
+                    if (store.freeSpaceBytes() < s.sizeBytes - already + 300_000_000L) a.toast("Espace insuffisant")
+                    else { store.download(s); render() }
+                }))
+            }
+        }
+        if (s.latestUrl != null && dl?.active != true) {
+            val latest = File(store.dir(), store.latestFileOf(s))
+            if (!latest.exists() && store.customDownloads()[latest.name]?.active != true) {
+                box.addView(a.text("Google a publié une version plus récente de ce fichier. Nox garde par défaut la version testée ; tu peux essayer la nouvelle à côté.", 12f, Ui.MUTED)
+                    .apply { setPadding(0, a.dp(10), 0, a.dp(4)) })
+                box.addView(row(a.pillButton("Essayer la dernière version", filled = false) {
+                    val err = store.downloadLatest(s)
+                    if (err != null) a.toast(err)
+                    render()
                 }))
             }
         }
         return box
     }
 
-    private fun customCard(file: String, id: Long): View {
+    private fun customCard(file: String, dl: ModelStore.Dl): View {
         val box = cardBox(false)
         box.addView(a.text(file.removeSuffix(".litertlm"), 15f, Ui.TEXT, bold = true))
-        val st = store.statusOf(id)
-        val got = st?.second ?: 0L
-        val tot = st?.third ?: -1L
+        val got = dl.got
+        val tot = dl.total
         val pct = if (tot > 0) (got * 100 / tot).toInt() else 0
         box.addView(ProgressBar(a, null, android.R.attr.progressBarStyleHorizontal).apply {
-            max = 100; progress = pct; isIndeterminate = tot <= 0
+            max = 100; progress = pct; isIndeterminate = tot <= 0 && dl.active
             progressTintList = android.content.res.ColorStateList.valueOf(Ui.CYAN)
         }, LinearLayout.LayoutParams(-1, a.dp(8)).apply { topMargin = a.dp(8) })
-        val label = when (st?.first) {
-            DownloadManager.STATUS_FAILED -> "Échec (lien privé, protégé par licence ou invalide)"
-            DownloadManager.STATUS_SUCCESSFUL -> "Terminé"
-            DownloadManager.STATUS_PAUSED -> "En pause (réseau ?) · $pct %"
-            DownloadManager.STATUS_PENDING -> "En attente…"
+        val label = when (dl.state) {
+            ModelStore.ST_FAILED -> "✖ ${dl.error}"
+            ModelStore.ST_DONE -> "Terminé : il apparaît dans « Modèles importés »"
+            ModelStore.ST_PAUSED -> "${dl.error ?: "Réseau coupé"} · $pct %"
+            ModelStore.ST_PENDING -> "Connexion à Hugging Face…"
             else -> if (tot > 0) "$pct % · ${ModelStore.human(got)} / ${ModelStore.human(tot)}" else ModelStore.human(got)
         }
         box.addView(a.text(label, 12.5f, Ui.MUTED).apply { setPadding(0, a.dp(6), 0, a.dp(6)) })
-        box.addView(row(a.pillButton("Annuler", filled = false) { store.cancelCustom(file); render() }))
+        box.addView(row(a.pillButton(if (dl.active) "Annuler" else "Retirer", filled = false) { store.cancelCustom(file); render() }))
         return box
-    }
-
-    private fun checkFinishedDownload(s: ModelStore.Spec) {
-        val id = a.getSharedPreferences("nox_dl", Activity.MODE_PRIVATE).getLong(s.id, -1)
-        if (id < 0) return
-        val st = store.statusOf(id) ?: return
-        if (st.first == DownloadManager.STATUS_FAILED) {
-            a.getSharedPreferences("nox_dl", Activity.MODE_PRIVATE).edit().remove(s.id).apply()
-            a.toast("Le téléchargement a échoué, réessaie (Wi-Fi conseillé)")
-        }
     }
 
     private fun fileCard(f: File): View {

@@ -156,7 +156,7 @@ class LlmEngine(
             }
             if (engine == null) {
                 NoxLog.e("MOTEUR", "Aucune configuration n'a démarré", lastErr)
-                post { onResult(false, "Impossible de charger le modèle : ${lastErr?.message ?: "erreur inconnue"}") }
+                post { onResult(false, loadFailureMessage(file.name, lastErr)) }
                 return@execute
             }
             try {
@@ -587,6 +587,22 @@ class LlmEngine(
         NoxLog.w("OUTIL", "Appel d'outil mal formé rattrapé : $name($args) → ${out.take(80)}")
         post { l.onChunk(out); l.onDone(stats(t0, System.nanoTime(), out.length)) }
         return true
+    }
+
+    /**
+     * Toutes les configurations ont refusé le fichier. « Failed to create engine » vient presque toujours d'un
+     * fichier que ce moteur ne sait pas lire (version plus récente publiée par Google, comme le 14/12/2026)
+     * ou d'un fichier abîmé : on le dit, et on indique la version compatible.
+     */
+    private fun loadFailureMessage(name: String, t: Throwable?): String {
+        val raw = t?.message ?: "erreur inconnue"
+        val unreadable = raw.contains("Failed to create engine", ignoreCase = true) || raw.contains("UNKNOWN")
+        return if (unreadable) {
+            "Ce fichier ($name) n'est pas lisible par le moteur de Nox : version trop récente ou fichier abîmé. " +
+                "Menu › Modèles : télécharge la version compatible de Gemma 4 (bouton « Télécharger »)."
+        } else {
+            "Impossible de charger le modèle : $raw"
+        }
     }
 
     private fun friendly(t: Throwable): String = when {

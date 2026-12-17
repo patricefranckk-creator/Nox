@@ -137,7 +137,7 @@ class MainActivity : Activity(), VoiceIn.Listener, VoiceOut.Listener, AudioCaptu
     /** Si un téléchargement se termine pendant que Nox dort, on le branche automatiquement. */
     private val autoPlug = object : Runnable {
         override fun run() {
-            store.pruneCustom().forEach { toast("Échec du téléchargement de $it (lien privé ou invalide ?)") }
+            store.pruneCustom().forEach { (file, why) -> toast("Échec du téléchargement de $file : $why") }
             if (!embedTried && store.embedFile() != null) { embedTried = true; library.enableSemantic() }
             if (!engine.ready && !Nox.loading && (prefs.modelPath.isBlank() || !java.io.File(prefs.modelPath).exists())) {
                 val ready = store.localModels().firstOrNull()
