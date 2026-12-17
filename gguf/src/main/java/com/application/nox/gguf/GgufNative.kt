@@ -1,0 +1,47 @@
+package com.application.nox.gguf
+
+/**
+ * Déclarations JNI de `gguf_bridge.cpp` (llama.cpp). Un seul fil doit l'appeler à la fois :
+ * dans Nox, c'est le fil du modèle de LlmEngine.
+ */
+object GgufNative {
+    /** Module CPU retenu (« android_armv8.6_1 »…) ou l'erreur de chargement de la bibliothèque. */
+    val cpuVariant: String by lazy {
+        try {
+            System.loadLibrary("nox_gguf")
+            nativeInit()
+        } catch (t: Throwable) {
+            "indisponible : ${t.message}"
+        }
+    }
+
+    val available: Boolean get() = !cpuVariant.startsWith("indisponible")
+
+    external fun nativeInit(): String
+
+    /** Charge le modèle et crée sa mémoire de travail de [nCtx] jetons. */
+    external fun nativeLoad(path: String, nThreads: Int, nCtx: Int): Boolean
+
+    external fun nativeUnload()
+
+    external fun nativeContextSize(): Int
+
+    /** Architecture, taille et quantification du modèle chargé (« qwen3 4B Q4_K - Medium »). */
+    external fun nativeDescription(): String
+
+    /** Conversation mise en forme avec le modèle de dialogue du fichier, tour de l'assistant ouvert. */
+    external fun nativeFormat(roles: Array<String>, texts: Array<String>): String?
+
+    external fun nativeCountTokens(prompt: String): Int
+
+    /** 0 : prêt · -1 : erreur · -2 : trop long pour la mémoire de travail. */
+    external fun nativeStart(prompt: String, maxTokens: Int, temperature: Float, topK: Int, topP: Float): Int
+
+    /** Morceau suivant, "" en attente d'un caractère complet, null à la fin. */
+    external fun nativeNext(): String?
+
+    external fun nativeEnd()
+
+    /** Jetons présents dans la mémoire de travail. */
+    external fun nativeCachedTokens(): Int
+}

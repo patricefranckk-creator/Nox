@@ -16,6 +16,7 @@ import com.google.ai.edge.litertlm.Message
 import com.google.ai.edge.litertlm.MessageCallback
 import com.google.ai.edge.litertlm.ModelInfo
 import com.google.ai.edge.litertlm.SamplerConfig
+import com.application.nox.gguf.GgufNative
 import java.io.File
 import java.text.SimpleDateFormat
 import java.util.Date
@@ -30,6 +31,8 @@ import java.util.concurrent.Executors
  *  - compétences (function calling) exécutées automatiquement par le moteur ;
  *  - mémoire longue injectée dans la consigne système, préambule pré-calculé au démarrage ;
  *  - compactage automatique du contexte, filtre des blocs de réflexion.
+ * Les fichiers .gguf passent par le second moteur (llama.cpp, CPU, texte seul) : même consigne,
+ * même historique, mêmes filtres.
  */
 class LlmEngine(
     private val ctx: Context,
@@ -81,6 +84,13 @@ class LlmEngine(
     @Volatile private var inference: ResourceManager.Lease? = null
     @Volatile private var lightenPending = false
 
+    /** Le modèle chargé est un GGUF (llama.cpp) et non un .litertlm. */
+    @Volatile var gguf = false; private set
+    /** Conversation en cours côté GGUF : llama.cpp n'a pas d'objet conversation, Nox la tient lui-même. */
+    private val ggufTurns = ArrayList<ChatMsg>()
+    private var ggufSystem = ""
+    private val loaded get() = engine != null || gguf
+
     // ------------------------------------------------------------------ chargement
 
     fun load(history: List<ChatMsg>, onStatus: (String) -> Unit, onResult: (ok: Boolean, msg: String) -> Unit) {
@@ -98,6 +108,10 @@ class LlmEngine(
             NoxLog.i("MOTEUR", "Chargement de ${file.name} (${NoxLog.gb(file.length())}) · demandé : ${prefs.backend.uppercase()}, turbo=${prefs.turbo}, " +
                 "contexte=${prefs.contextTokens}, écoute=${prefs.listenMode}, vue=${prefs.vision}, compétences=${prefs.skillsEnabled}")
             NoxLog.i("MOTEUR", "Avant chargement : ${NoxLog.memSnapshot()}")
+            if (isGguf(file.name)) {
+                loadGguf(file, history, loadClock, onStatus, onResult)
+                return@execute
+            }
 
             val probeClock = NoxLog.chrono()
             val info = cachedProbe(file)
@@ -302,9 +316,10 @@ class LlmEngine(
     private fun roomAfterCompaction(): Int =
         (ctxTokens * CHARS_PER_TOKEN * USABLE).toInt() - baseChars - ANSWER_RESERVE
 
-    private fun newConversation(history: List<ChatMsg>, reserve: Int = 0): Conversation {
-        val e = engine ?: error("moteur absent")
-        baseChars = systemPrompt(prefs.skillsEnabled && toolsCapable).length + if (prefs.skillsEnabled && toolsCapable) SKILLS_PROMPT_CHARS else 0
+    /** Derniers messages repris mot pour mot, résumé des précédents, et leur poids en caractères. */
+    private class Kept(val messages: List<ChatMsg>, val recap: String, val chars: Int)
+
+    private fun keepHistory(history: List<ChatMsg>, reserve: Int): Kept {
         val budgetChars = minOf((ctxTokens * CHARS_PER_TOKEN * 0.40).toInt(), roomAfterCompaction() - reserve).coerceAtLeast(0)
         val kept = ArrayList<ChatMsg>()
         var used = 0
@@ -313,11 +328,21 @@ class LlmEngine(
             if (kept.size >= FULL_MESSAGES || used + m.text.length > budgetChars) break
             kept.add(0, m); used += m.text.length
         }
-        while (kept.isNotEmpty() && !kept.first().fromUser) kept.removeAt(0)
+        while (kept.isNotEmpty() && !kept.first().fromUser) { used -= kept.first().text.length; kept.removeAt(0) }
         // Les échanges plus anciens ne repartent pas en entier : un court résumé (questions + 1re phrase des réponses)
         val older = usable.take(usable.size - kept.size).takeLast(RECAP_MESSAGES)
         val recap = recap(older, (budgetChars - used).coerceIn(0, RECAP_CHARS))
         if (recap.isNotEmpty()) NoxLog.d("MOTEUR", "Résumé des ${older.size} messages plus anciens : ${recap.length} caractères au lieu de ${older.sumOf { it.text.length }}")
+        return Kept(kept, recap, used)
+    }
+
+    private fun newConversation(history: List<ChatMsg>, reserve: Int = 0): Conversation {
+        val e = engine ?: error("moteur absent")
+        baseChars = systemPrompt(prefs.skillsEnabled && toolsCapable).length + if (prefs.skillsEnabled && toolsCapable) SKILLS_PROMPT_CHARS else 0
+        val k = keepHistory(history, reserve)
+        val kept = k.messages
+        val recap = k.recap
+        val used = k.chars
         val initial = kept.map { if (it.fromUser) Message.user(it.text) else Message.model(it.text) }
         val sampler = SamplerConfig(topK = 40, topP = 0.95, temperature = prefs.temperature.toDouble())
 
@@ -358,7 +383,7 @@ class LlmEngine(
      */
     fun lighten(history: List<ChatMsg>) {
         val full = charsInContext > ctxTokens * CHARS_PER_TOKEN * USABLE * ResourceManager.earlyCompact()
-        if ((!lightenPending && !full) || busy || engine == null) return
+        if ((!lightenPending && !full) || busy || !loaded) return
         if (full && !lightenPending) NoxLog.i("MOTEUR", "Mémoire de travail bien remplie : compactage d'avance, pendant que tu lis")
         lightenPending = false
         heavyChars = 0
@@ -372,6 +397,11 @@ class LlmEngine(
 
     fun resetConversation(history: List<ChatMsg>, done: (() -> Unit)? = null) {
         worker.execute {
+            if (gguf) {
+                ggufNewConversation(history)
+                post { done?.invoke() }
+                return@execute
+            }
             try { conversation?.close() } catch (_: Throwable) {}
             conversation = null
             if (engine != null) {
@@ -402,7 +432,7 @@ class LlmEngine(
                 }
                 heavyChars = ctxText.length
                 val full = ctxText + "\nMessage de l'utilisateur : " + text
-                submitNow(Message.user(full), full.length, null, history, l, "texte")
+                if (gguf) ggufSubmit(full, text, l, "texte") else submitNow(Message.user(full), full.length, null, history, l, "texte")
                 return@execute
             }
             val ragClock = NoxLog.chrono()
@@ -420,6 +450,11 @@ class LlmEngine(
             val asked = if (hint != null && skillsActive) "$text\n(outil adapté : « $hint »)" else text
             if (hint != null && skillsActive) NoxLog.d("GEN", "Indice d'outil : $hint")
             val full = if (ctxBlock.isEmpty()) asked else ctxBlock + "\nMessage de l'utilisateur : " + asked
+            if (gguf) {
+                if (image != null) NoxLog.i("VUE", "Modèle GGUF : pas de vue, la photo est ignorée")
+                ggufSubmit(full.ifBlank { text }, text, l, "texte")
+                return@execute
+            }
             val msg = if (image != null && visionReady)
                 Message.user(Contents.of(Content.ImageBytes(image), Content.Text(PHOTO_INSTRUCTION + "\n\n" + full.ifBlank { "Décris cette image." })))
             else Message.user(full)
@@ -676,7 +711,145 @@ class LlmEngine(
         try { engine?.close() } catch (_: Throwable) {}
         conversation = null
         engine = null
+        if (gguf) {
+            try { GgufNative.nativeUnload() } catch (_: Throwable) {}
+            gguf = false
+            ggufTurns.clear()
+        }
         busy = false
+    }
+
+    // ------------------------------------------------------------------ moteur GGUF (llama.cpp)
+
+    private fun isGguf(name: String) = name.endsWith(".gguf", ignoreCase = true)
+
+    private fun loadGguf(file: File, history: List<ChatMsg>, loadClock: NoxLog.Chrono,
+                         onStatus: (String) -> Unit, onResult: (ok: Boolean, msg: String) -> Unit) {
+        if (!GgufNative.available) {
+            NoxLog.e("MOTEUR", "Moteur GGUF ${GgufNative.cpuVariant}")
+            post { onResult(false, "Moteur GGUF ${GgufNative.cpuVariant}") }
+            return
+        }
+        val ctxWanted = ResourceManager.contextFor(prefs.contextTokens)
+        NoxLog.i("MOTEUR", "Moteur GGUF (llama.cpp) · module CPU ${GgufNative.cpuVariant} · contexte demandé $ctxWanted")
+        var ok = false
+        for (c in linkedSetOf(ctxWanted, 4096, 2048)) {
+            if (c > ctxWanted) continue
+            post { onStatus("Démarrage llama.cpp (CPU, contexte $c)…") }
+            val t0 = System.currentTimeMillis()
+            ok = try { GgufNative.nativeLoad(file.absolutePath, bigCores(), c) } catch (t: Throwable) { NoxLog.e("MOTEUR", "llama.cpp", t); false }
+            if (ok) {
+                NoxLog.p("MOTEUR", "Moteur GGUF prêt en ${System.currentTimeMillis() - t0} ms · ${GgufNative.nativeDescription()} · contexte ${GgufNative.nativeContextSize()}")
+                break
+            }
+            NoxLog.w("MOTEUR", "llama.cpp refuse ${file.name} avec un contexte de $c (mémoire ou fichier)")
+        }
+        if (!ok) {
+            post { onResult(false, "Impossible de charger ${file.name} : fichier GGUF abîmé, architecture inconnue de llama.cpp ou mémoire insuffisante.") }
+            return
+        }
+        gguf = true
+        ctxTokens = GgufNative.nativeContextSize()
+        audioReady = false
+        visionReady = false
+        toolsCapable = false
+        skillsActive = false
+        backendLabel = "CPU·GGUF"
+        ggufNewConversation(history)
+        NoxLog.p("MOTEUR", "Chargement total ${loadClock.ms()} ms · ${NoxLog.memSnapshot()}")
+        ready = true
+        post { onResult(true, "$modelLabel · $backendLabel") }
+    }
+
+    private fun ggufNewConversation(history: List<ChatMsg>) {
+        baseChars = systemPrompt(false).length
+        val k = keepHistory(history, 0)
+        // Qwen3 réfléchit longuement avant chaque réponse : coupé (le filtre masquerait de toute façon la réflexion)
+        val noThink = if (GgufNative.nativeDescription().startsWith("qwen3", ignoreCase = true)) "\n/no_think" else ""
+        ggufSystem = systemPrompt(false, k.recap) + noThink
+        ggufTurns.clear()
+        ggufTurns.addAll(k.messages.map { ChatMsg(it.fromUser, it.text, it.time) })
+        skills.conversationStart = k.messages.firstOrNull()?.time ?: System.currentTimeMillis()
+        charsInContext = k.chars + ggufSystem.length
+    }
+
+    private fun ggufPrompt(user: String): String? {
+        val roles = ArrayList<String>()
+        val texts = ArrayList<String>()
+        roles += "system"; texts += ggufSystem
+        for (m in ggufTurns) { roles += if (m.fromUser) "user" else "assistant"; texts += m.text }
+        roles += "user"; texts += user
+        return GgufNative.nativeFormat(roles.toTypedArray(), texts.toTypedArray())
+    }
+
+    /**
+     * Un tour GGUF, sur le fil du modèle. Toute la conversation est renvoyée mise en forme :
+     * llama.cpp ne relit que ce qui a changé depuis le tour précédent. Si elle ne tient plus,
+     * les échanges les plus anciens sortent un par un. [shown] : ce que l'utilisateur a dit, gardé
+     * dans l'historique à la place des extraits (web, fiches) qui ne servent qu'à ce tour.
+     */
+    private fun ggufSubmit(full: String, shown: String, l: StreamListener, mode: String) {
+        stopRequested = false
+        inference?.release()
+        inference = ResourceManager.begin(ResourcePolicy.Activity.INFERENCE)
+        val t0 = System.nanoTime()
+        var tFirst = 0L
+        var chars = 0
+        fun fail(msg: String) {
+            busy = false
+            inference?.release()
+            post { l.onError(msg) }
+        }
+        var prompt = ggufPrompt(full) ?: return fail("Ce modèle GGUF n'a pas de format de dialogue lisible")
+        val limit = ctxTokens - GGUF_ANSWER_TOKENS
+        var dropped = 0
+        while (GgufNative.nativeCountTokens(prompt) > limit && ggufTurns.isNotEmpty()) {
+            ggufTurns.removeAt(0); dropped++
+            while (ggufTurns.isNotEmpty() && !ggufTurns.first().fromUser) { ggufTurns.removeAt(0); dropped++ }
+            prompt = ggufPrompt(full) ?: return fail("Ce modèle GGUF n'a pas de format de dialogue lisible")
+        }
+        if (dropped > 0) NoxLog.i("MOTEUR", "Mémoire de travail GGUF pleine : $dropped message(s) ancien(s) retiré(s)")
+        NoxLog.d("GEN", "Envoi GGUF ($mode, ${GgufNative.nativeCountTokens(prompt)} jetons, ${GgufNative.nativeCachedTokens()} déjà en mémoire) · ${NoxLog.memSnapshot()}")
+        val rc = GgufNative.nativeStart(prompt, ctxTokens, prefs.temperature, 40, 0.95f)
+        if (rc != 0) {
+            NoxLog.e("GEN", "llama.cpp refuse le tour (code $rc)")
+            return fail(if (rc == -2) "Message trop long pour la mémoire de travail : raccourcis-le ou passe le contexte à 8K dans Réglages." else "Erreur du moteur GGUF")
+        }
+        val think = ThinkFilter()
+        val suggest = if (prefs.suggestions) SuggestFilter() else null
+        val reply = StringBuilder()
+        try {
+            while (!stopRequested) {
+                val piece = GgufNative.nativeNext() ?: break
+                if (piece.isEmpty()) continue
+                var chunk = think.feed(piece)
+                if (suggest != null) chunk = suggest.feed(chunk)
+                reply.append(chunk)
+                if (chunk.isNotEmpty()) {
+                    if (tFirst == 0L) tFirst = System.nanoTime()
+                    chars += chunk.length
+                    post { l.onChunk(chunk) }
+                }
+            }
+        } catch (t: Throwable) {
+            NoxLog.e("GEN", "Erreur pendant la génération GGUF", t)
+        } finally {
+            GgufNative.nativeEnd()
+        }
+        if (stopRequested) NoxLog.i("GEN", "Génération interrompue après $chars caractères")
+        suggest?.let { sf ->
+            sf.flushVisible().let { rest -> if (rest.isNotEmpty()) { reply.append(rest); chars += rest.length; post { l.onChunk(rest) } } }
+            val list = sf.suggestions()
+            if (list.isNotEmpty()) post { l.onSuggestions(list) }
+        }
+        ggufTurns += ChatMsg(true, shown.ifBlank { full })
+        ggufTurns += ChatMsg(false, reply.toString().trim())
+        charsInContext = (GgufNative.nativeCachedTokens() * CHARS_PER_TOKEN).toInt()
+        busy = false
+        inference?.release()
+        val stats = stats(t0, tFirst, chars)
+        record(mode, t0, tFirst, chars)
+        post { l.onDone(if (stopRequested) "interrompu" else stats) }
     }
 
     private fun post(r: () -> Unit) = main.post(r)
@@ -697,6 +870,8 @@ class LlmEngine(
         private const val SKILLS_PROMPT_CHARS = 2400
         /** Jetons audio par seconde (estimation prudente pour la gestion du contexte). */
         private const val AUDIO_TOKENS_PER_S = 12
+        /** Place gardée pour la réponse d'un modèle GGUF, en jetons. */
+        private const val GGUF_ANSWER_TOKENS = 512
 
         /**
 

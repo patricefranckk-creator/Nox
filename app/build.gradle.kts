@@ -78,4 +78,6 @@ dependencies {
     // Agrandissement HD des images (Real-ESRGAN via stable-diffusion.cpp, repris de Lia)
     implementation(project(":imagegen"))
     implementation(project(":imagegen-fast"))
+    // Second moteur : llama.cpp pour les modèles GGUF (Qwen, Llama, Mistral, versions communautaires)
+    implementation(project(":gguf"))
 }

@@ -1,0 +1,1 @@
+-keep class com.application.nox.gguf.GgufNative { native <methods>; }

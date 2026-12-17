@@ -15,7 +15,7 @@ import java.net.URL
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.Executors
 
-/** Catalogue, téléchargement et import des modèles .litertlm. */
+/** Catalogue, téléchargement et import des modèles .litertlm (LiteRT-LM) et .gguf (llama.cpp). */
 class ModelStore(private val ctx: Context) {
 
     data class Spec(
@@ -75,9 +75,30 @@ class ModelStore(private val ctx: Context) {
 
     fun embedFile(): File? = fileFor(embedSpec).takeIf { isInstalled(embedSpec) && downloadOf(embedSpec)?.active != true }
 
-    fun specForFile(name: String): Spec? = catalog.firstOrNull { it.file == name || latestFileOf(it) == name }
+    fun specForFile(name: String): Spec? =
+        catalog.firstOrNull { it.file == name || latestFileOf(it) == name } ?: ggufSuggestions.firstOrNull { it.file == name }
 
     private fun isEmbedding(name: String) = name.lowercase().contains("embedding")
+
+    /** Modèles GGUF sans censure proposés (llama.cpp, CPU, texte seul). */
+    val ggufSuggestions = listOf(
+        Spec(
+            "qwen3-4b-abliterated", "Qwen3 4B abliterated",
+            "mlabonne_Qwen3-4B-abliterated-Q4_K_M.gguf",
+            "https://huggingface.co/bartowski/mlabonne_Qwen3-4B-abliterated-GGUF/resolve/main/mlabonne_Qwen3-4B-abliterated-Q4_K_M.gguf",
+            2_497_280_544L,
+            "Sans censure, bon français, plus lent que Gemma (CPU).",
+            cpuOnly = true,
+        ),
+        Spec(
+            "qwen3-1.7b-abliterated", "Qwen3 1.7B abliterated",
+            "mlabonne_Qwen3-1.7B-abliterated-Q4_K_M.gguf",
+            "https://huggingface.co/bartowski/mlabonne_Qwen3-1.7B-abliterated-GGUF/resolve/main/mlabonne_Qwen3-1.7B-abliterated-Q4_K_M.gguf",
+            1_107_408_832L,
+            "Sans censure, léger et rapide, réponses plus simples.",
+            cpuOnly = true,
+        ),
+    )
 
     private val main = Handler(Looper.getMainLooper())
     private val io = Executors.newSingleThreadExecutor()
@@ -91,10 +112,10 @@ class ModelStore(private val ctx: Context) {
         return f.exists() && f.length() > s.minBytes
     }
 
-    /** Tous les .litertlm présents (catalogue + imports). */
+    /** Tous les modèles présents (catalogue + imports), .litertlm et .gguf. */
     fun localModels(): List<File> {
         val busy = downloadingFiles()
-        return dir().listFiles { f -> f.isFile && f.name.endsWith(".litertlm") && f.name !in busy && !isEmbedding(f.name) }
+        return dir().listFiles { f -> f.isFile && isModelFile(f.name) && f.name !in busy && !isEmbedding(f.name) }
             ?.sortedBy { it.name }.orEmpty()
     }
 
@@ -253,7 +274,7 @@ class ModelStore(private val ctx: Context) {
     fun customDownloads(): Map<String, Dl> = downloads.filterValues { it.custom }.mapValues { it.value.dl }
 
     /**
-     * Accepte un lien Hugging Face vers un .litertlm (page « blob » ou lien direct « resolve »).
+     * Accepte un lien Hugging Face vers un .litertlm ou un .gguf (page « blob » ou lien direct « resolve »).
      * [saveAs] : nom du fichier enregistré (par défaut, celui du lien).
      * @return null si OK, sinon le message d'erreur.
      */
@@ -263,7 +284,7 @@ class ModelStore(private val ctx: Context) {
         url = url.substringBefore('?').substringBefore('#')
         if (url.contains("huggingface.co") && url.contains("/blob/")) url = url.replace("/blob/", "/resolve/")
         val name = saveAs ?: Uri.decode(url.substringAfterLast('/'))
-        if (!name.endsWith(".litertlm")) return "Le lien doit pointer vers un fichier .litertlm"
+        if (!isModelFile(name)) return "Le lien doit pointer vers un fichier .litertlm ou .gguf"
         if (name.contains('/') || name.startsWith(".")) return "Nom de fichier invalide"
         if (downloads[name]?.dl?.active == true) return "Ce fichier est déjà en cours de téléchargement"
         if (freeSpaceBytes() < 300_000_000L) return "Espace insuffisant"
@@ -290,7 +311,7 @@ class ModelStore(private val ctx: Context) {
 
     // ----------------------------------------------------------- import
 
-    /** Copie un .litertlm choisi dans le stockage du téléphone vers le dossier de Nox. */
+    /** Copie un .litertlm ou un .gguf choisi dans le stockage du téléphone vers le dossier de Nox. */
     fun import(uri: Uri, progress: (Int) -> Unit, done: (File?, String?) -> Unit) {
         io.execute {
             try {
@@ -304,8 +325,8 @@ class ModelStore(private val ctx: Context) {
                         if (si >= 0) size = c.getLong(si)
                     }
                 }
-                if (!name.endsWith(".litertlm")) {
-                    main.post { done(null, "Choisis un fichier .litertlm (format LiteRT-LM)") }
+                if (!isModelFile(name)) {
+                    main.post { done(null, "Choisis un fichier .litertlm (LiteRT-LM) ou .gguf (llama.cpp)") }
                     return@execute
                 }
                 if (size > 0 && size > freeSpaceBytes() - 200_000_000L) {
@@ -343,6 +364,8 @@ class ModelStore(private val ctx: Context) {
     fun delete(f: File) = f.delete()
 
     companion object {
+        fun isModelFile(name: String) = name.endsWith(".litertlm") || name.endsWith(".gguf", ignoreCase = true)
+
         const val ST_PENDING = 1
         const val ST_RUNNING = 2
         const val ST_PAUSED = 4

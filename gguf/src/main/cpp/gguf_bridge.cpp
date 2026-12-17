@@ -1,0 +1,270 @@
+// Pont JNI entre GgufNative.kt et llama.cpp : le second moteur de Nox, pour les fichiers GGUF.
+//
+// Repris du pont éprouvé de Lia (llama_bridge.cpp), réduit au texte :
+//  - le modèle et son contexte (cache KV) restent chargés d'un tour à l'autre ;
+//  - à chaque tour, Kotlin renvoie toute la conversation mise en forme ; seuls les jetons
+//    qui diffèrent de ceux déjà en cache sont relus (préfixe commun), le reste est gratuit ;
+//  - lots de 512 jetons : dans Lia, sur ce même Honor, un lot plus court juste après un lot
+//    plein faisait planter ggml ; 512 couvre presque toujours un tour en un seul lot.
+
+#include <jni.h>
+#include <android/log.h>
+#include <algorithm>
+#include <mutex>
+#include <string>
+#include <vector>
+
+#include "common.h"
+#include "sampling.h"
+#include "llama.h"
+#include "ggml-backend.h"
+
+#define LOG_TAG "nox-gguf"
+#define LOGi(...) __android_log_print(ANDROID_LOG_INFO, LOG_TAG, __VA_ARGS__)
+#define LOGe(...) __android_log_print(ANDROID_LOG_ERROR, LOG_TAG, __VA_ARGS__)
+
+namespace {
+
+constexpr int kBatchSize = 512;
+
+std::mutex g_init_mutex;
+bool g_inited = false;
+std::string g_cpu_variant;
+
+llama_model *g_model = nullptr;
+llama_context *g_ctx = nullptr;
+llama_batch g_batch{};
+std::vector<llama_token> g_cached;   // exactement ce que contient le cache KV (séquence 0)
+
+common_sampler *g_sampler = nullptr;
+llama_pos g_pos = 0;
+llama_pos g_stop_pos = 0;
+std::string g_pending_utf8;
+
+void log_cb(enum ggml_log_level level, const char *text, void *) {
+    if (level == GGML_LOG_LEVEL_ERROR) __android_log_write(ANDROID_LOG_ERROR, LOG_TAG, text);
+    else if (level == GGML_LOG_LEVEL_WARN) __android_log_write(ANDROID_LOG_WARN, LOG_TAG, text);
+}
+
+// Le module CPU le plus rapide que la puce accepte : ggml_backend_load refuse un module
+// dont les instructions manquent au processeur.
+void ensure_backend() {
+    std::lock_guard<std::mutex> lock(g_init_mutex);
+    if (g_inited) return;
+    llama_log_set(log_cb, nullptr);
+    llama_backend_init();
+    static const char *variants[] = {
+        "android_armv8.6_1", // dotprod + fp16 + i8mm
+        "android_armv8.2_2", // dotprod + fp16
+        "android_armv8.2_1", // dotprod
+        "android_armv8.0_1", // tout ARM 64 bits
+    };
+    for (const char *v : variants) {
+        std::string name = std::string("libggml-cpu-") + v + ".so";
+        if (ggml_backend_load(name.c_str()) != nullptr) { g_cpu_variant = v; break; }
+    }
+    if (g_cpu_variant.empty() && ggml_backend_load("libggml-cpu.so") != nullptr) g_cpu_variant = "armv8.0";
+    if (g_cpu_variant.empty()) g_cpu_variant = "introuvable";
+    g_inited = true;
+}
+
+bool valid_utf8(const std::string &s) {
+    const auto *b = reinterpret_cast<const unsigned char *>(s.c_str());
+    while (*b) {
+        int extra;
+        if ((*b & 0x80) == 0x00) extra = 0;
+        else if ((*b & 0xE0) == 0xC0) extra = 1;
+        else if ((*b & 0xF0) == 0xE0) extra = 2;
+        else if ((*b & 0xF8) == 0xF0) extra = 3;
+        else return false;
+        b++;
+        for (int i = 0; i < extra; i++) {
+            if ((*b & 0xC0) != 0x80) return false;
+            b++;
+        }
+    }
+    return true;
+}
+
+void free_turn() {
+    if (g_sampler) { common_sampler_free(g_sampler); g_sampler = nullptr; }
+    g_pending_utf8.clear();
+}
+
+void free_all() {
+    free_turn();
+    if (g_batch.token != nullptr) { llama_batch_free(g_batch); g_batch = {}; }
+    if (g_ctx) { llama_free(g_ctx); g_ctx = nullptr; }
+    if (g_model) { llama_model_free(g_model); g_model = nullptr; }
+    g_cached.clear();
+}
+
+std::string jstr(JNIEnv *env, jstring s) {
+    const char *c = env->GetStringUTFChars(s, nullptr);
+    std::string out(c);
+    env->ReleaseStringUTFChars(s, c);
+    return out;
+}
+
+} // namespace
+
+extern "C" JNIEXPORT jstring JNICALL
+Java_com_application_nox_gguf_GgufNative_nativeInit(JNIEnv *env, jobject) {
+    ensure_backend();
+    return env->NewStringUTF(g_cpu_variant.c_str());
+}
+
+extern "C" JNIEXPORT jboolean JNICALL
+Java_com_application_nox_gguf_GgufNative_nativeLoad(JNIEnv *env, jobject, jstring jpath, jint nThreads, jint nCtx) {
+    ensure_backend();
+    free_all();
+    const std::string path = jstr(env, jpath);
+    llama_model_params mp = llama_model_default_params();
+    mp.n_gpu_layers = 0;
+    g_model = llama_model_load_from_file(path.c_str(), mp);
+    if (!g_model) { LOGe("chargement du modèle impossible : %s", path.c_str()); return JNI_FALSE; }
+
+    llama_context_params cp = llama_context_default_params();
+    cp.n_ctx = (uint32_t) std::max((int) nCtx, kBatchSize);
+    cp.n_batch = kBatchSize;
+    cp.n_ubatch = kBatchSize;
+    cp.n_threads = std::max(1, (int) nThreads);
+    cp.n_threads_batch = cp.n_threads;
+    g_ctx = llama_init_from_model(g_model, cp);
+    if (!g_ctx) { LOGe("contexte impossible (mémoire ?)"); free_all(); return JNI_FALSE; }
+    g_batch = llama_batch_init(kBatchSize, 0, 1);
+    LOGi("modèle prêt : %s (cpu %s, contexte %d)", path.c_str(), g_cpu_variant.c_str(), (int) llama_n_ctx(g_ctx));
+    return JNI_TRUE;
+}
+
+extern "C" JNIEXPORT void JNICALL
+Java_com_application_nox_gguf_GgufNative_nativeUnload(JNIEnv *, jobject) {
+    free_all();
+}
+
+extern "C" JNIEXPORT jint JNICALL
+Java_com_application_nox_gguf_GgufNative_nativeContextSize(JNIEnv *, jobject) {
+    return g_ctx ? (jint) llama_n_ctx(g_ctx) : 0;
+}
+
+extern "C" JNIEXPORT jstring JNICALL
+Java_com_application_nox_gguf_GgufNative_nativeDescription(JNIEnv *env, jobject) {
+    if (!g_model) return env->NewStringUTF("");
+    char buf[256];
+    llama_model_desc(g_model, buf, sizeof(buf));
+    return env->NewStringUTF(buf);
+}
+
+// Met la conversation en forme avec le modèle de dialogue rangé dans le fichier GGUF
+// (ChatML pour Qwen, celui de Llama 3, de Mistral, de Gemma…), suivi de l'ouverture du tour de l'assistant.
+extern "C" JNIEXPORT jstring JNICALL
+Java_com_application_nox_gguf_GgufNative_nativeFormat(JNIEnv *env, jobject, jobjectArray jroles, jobjectArray jtexts) {
+    if (!g_model) return nullptr;
+    const jsize n = env->GetArrayLength(jroles);
+    std::vector<std::string> roles(n), texts(n);
+    std::vector<llama_chat_message> msgs(n);
+    for (jsize i = 0; i < n; i++) {
+        roles[i] = jstr(env, (jstring) env->GetObjectArrayElement(jroles, i));
+        texts[i] = jstr(env, (jstring) env->GetObjectArrayElement(jtexts, i));
+    }
+    for (jsize i = 0; i < n; i++) msgs[i] = {roles[i].c_str(), texts[i].c_str()};
+    const char *tmpl = llama_model_chat_template(g_model, nullptr);
+    if (tmpl == nullptr) tmpl = "chatml";
+    std::vector<char> buf(16384);
+    int32_t len = llama_chat_apply_template(tmpl, msgs.data(), msgs.size(), true, buf.data(), (int32_t) buf.size());
+    if (len < 0) {
+        // modèle de dialogue inconnu de llama.cpp : ChatML, le plus répandu
+        len = llama_chat_apply_template("chatml", msgs.data(), msgs.size(), true, buf.data(), (int32_t) buf.size());
+        if (len < 0) return nullptr;
+    }
+    if (len > (int32_t) buf.size()) {
+        buf.resize(len + 1);
+        len = llama_chat_apply_template(tmpl, msgs.data(), msgs.size(), true, buf.data(), (int32_t) buf.size());
+        if (len < 0) len = llama_chat_apply_template("chatml", msgs.data(), msgs.size(), true, buf.data(), (int32_t) buf.size());
+        if (len < 0) return nullptr;
+    }
+    return env->NewStringUTF(std::string(buf.data(), len).c_str());
+}
+
+extern "C" JNIEXPORT jint JNICALL
+Java_com_application_nox_gguf_GgufNative_nativeCountTokens(JNIEnv *env, jobject, jstring jprompt) {
+    if (!g_ctx) return -1;
+    return (jint) common_tokenize(g_ctx, jstr(env, jprompt), true, true).size();
+}
+
+// 0 : prêt à générer · -1 : erreur · -2 : le texte dépasse la mémoire de travail.
+extern "C" JNIEXPORT jint JNICALL
+Java_com_application_nox_gguf_GgufNative_nativeStart(JNIEnv *env, jobject, jstring jprompt, jint maxTokens,
+                                                    jfloat temperature, jint topK, jfloat topP) {
+    if (!g_model || !g_ctx) return -1;
+    free_turn();
+    auto tokens = common_tokenize(g_ctx, jstr(env, jprompt), true, true);
+    const int n_ctx = (int) llama_n_ctx(g_ctx);
+    if ((int) tokens.size() + 16 > n_ctx) return -2;
+
+    size_t common = 0;
+    const size_t max_common = std::min(g_cached.size(), tokens.size());
+    while (common < max_common && g_cached[common] == tokens[common]) common++;
+    if (!tokens.empty() && common == tokens.size()) common = tokens.size() - 1;
+    if (common < g_cached.size()) {
+        if (!llama_memory_seq_rm(llama_get_memory(g_ctx), 0, (llama_pos) common, -1)) {
+            llama_memory_seq_rm(llama_get_memory(g_ctx), 0, 0, -1);
+            common = 0;
+        }
+    }
+    for (int i = (int) common; i < (int) tokens.size(); i += kBatchSize) {
+        const int n = std::min(kBatchSize, (int) tokens.size() - i);
+        common_batch_clear(g_batch);
+        for (int j = 0; j < n; j++) common_batch_add(g_batch, tokens[i + j], i + j, {0}, i + j == (int) tokens.size() - 1);
+        if (llama_decode(g_ctx, g_batch) != 0) {
+            LOGe("lecture du prompt impossible au jeton %d", i);
+            llama_memory_seq_rm(llama_get_memory(g_ctx), 0, 0, -1);
+            g_cached.clear();
+            return -1;
+        }
+    }
+    g_cached = std::move(tokens);
+    g_pos = (llama_pos) g_cached.size();
+    g_stop_pos = std::min(g_pos + std::max(1, (int) maxTokens), (llama_pos) (n_ctx - 1));
+
+    common_params_sampling sp;
+    sp.temp = temperature;
+    sp.top_k = topK;
+    sp.top_p = topP;
+    // anti-boucles (DRY) : les petits modèles répètent sinon la même ligne
+    sp.dry_multiplier = 0.8f;
+    sp.dry_base = 1.75f;
+    sp.dry_allowed_length = 2;
+    sp.dry_penalty_last_n = 256;
+    g_sampler = common_sampler_init(g_model, sp);
+    return g_sampler ? 0 : -1;
+}
+
+// Morceau de texte suivant ; "" si un caractère accentué attend son octet suivant ; null à la fin.
+extern "C" JNIEXPORT jstring JNICALL
+Java_com_application_nox_gguf_GgufNative_nativeNext(JNIEnv *env, jobject) {
+    if (!g_ctx || !g_sampler || g_pos >= g_stop_pos) return nullptr;
+    const llama_token tok = common_sampler_sample(g_sampler, g_ctx, -1);
+    common_sampler_accept(g_sampler, tok, true);
+    if (llama_vocab_is_eog(llama_model_get_vocab(g_model), tok)) return nullptr;
+    common_batch_clear(g_batch);
+    common_batch_add(g_batch, tok, g_pos, {0}, true);
+    if (llama_decode(g_ctx, g_batch) != 0) { LOGe("génération impossible à la position %d", (int) g_pos); return nullptr; }
+    g_pos++;
+    g_cached.push_back(tok);
+    g_pending_utf8 += common_token_to_piece(g_ctx, tok);
+    if (!valid_utf8(g_pending_utf8)) return env->NewStringUTF("");
+    jstring out = env->NewStringUTF(g_pending_utf8.c_str());
+    g_pending_utf8.clear();
+    return out;
+}
+
+extern "C" JNIEXPORT void JNICALL
+Java_com_application_nox_gguf_GgufNative_nativeEnd(JNIEnv *, jobject) {
+    free_turn();
+}
+
+extern "C" JNIEXPORT jint JNICALL
+Java_com_application_nox_gguf_GgufNative_nativeCachedTokens(JNIEnv *, jobject) {
+    return (jint) g_cached.size();
+}

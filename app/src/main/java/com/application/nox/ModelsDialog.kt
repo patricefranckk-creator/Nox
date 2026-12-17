@@ -70,7 +70,11 @@ class ModelsDialog(private val a: MainActivity) {
         body.addView(a.sectionTitle("Mémoire sémantique (bibliothèque)"))
         body.addView(card(store.embedSpec))
 
-        val imported = store.localModels().filter { f -> store.catalog.none { it.file == f.name } }
+        body.addView(a.sectionTitle("Sans censure · GGUF (llama.cpp)"))
+        body.addView(a.text("Moteur llama.cpp : processeur seulement, texte seul (pas d'image, de voix ni d'outils). Ces modèles répondent sans filtre.", 12.5f, Ui.MUTED))
+        store.ggufSuggestions.forEach { body.addView(card(it)) }
+
+        val imported = store.localModels().filter { f -> store.specForFile(f.name)?.takeIf { it.file == f.name } == null }
         if (imported.isNotEmpty()) {
             body.addView(a.sectionTitle("Modèles importés"))
             imported.forEach { body.addView(fileCard(it)) }
@@ -83,10 +87,10 @@ class ModelsDialog(private val a: MainActivity) {
         }
 
         body.addView(a.sectionTitle("Depuis un lien Hugging Face"))
-        body.addView(a.text("Colle le lien d'un fichier .litertlm Gemma série E (3n ou 4) : page du fichier ou lien de téléchargement.", 13f, Ui.MUTED))
+        body.addView(a.text("Colle le lien d'un fichier .litertlm Gemma série E (3n ou 4) ou d'un .gguf : page du fichier ou lien de téléchargement.", 13f, Ui.MUTED))
         urlField = EditText(a).apply {
             setText(pendingUrl)
-            hint = "huggingface.co/…/modele.litertlm"
+            hint = "huggingface.co/…/modele.litertlm ou .gguf"
             setHintTextColor(Ui.MUTED)
             setTextColor(Ui.TEXT)
             textSize = 13.5f
@@ -111,8 +115,8 @@ class ModelsDialog(private val a: MainActivity) {
         }).apply { setPadding(0, a.dp(8), 0, 0) })
 
         body.addView(a.sectionTitle("Depuis le téléphone"))
-        body.addView(a.text("Un .litertlm déjà téléchargé (navigateur, Drive…) ?", 13f, Ui.MUTED))
-        body.addView(row(a.pillButton("Importer un fichier .litertlm", filled = false) { pickFile() }).apply { setPadding(0, a.dp(8), 0, 0) })
+        body.addView(a.text("Un .litertlm ou .gguf déjà téléchargé (navigateur, Drive…) ?", 13f, Ui.MUTED))
+        body.addView(row(a.pillButton("Importer un fichier .litertlm ou .gguf", filled = false) { pickFile() }).apply { setPadding(0, a.dp(8), 0, 0) })
     }
 
     private fun card(s: ModelStore.Spec): View {
@@ -183,7 +187,7 @@ class ModelsDialog(private val a: MainActivity) {
 
     private fun customCard(file: String, dl: ModelStore.Dl): View {
         val box = cardBox(false)
-        box.addView(a.text(file.removeSuffix(".litertlm"), 15f, Ui.TEXT, bold = true))
+        box.addView(a.text(file.substringBeforeLast('.'), 15f, Ui.TEXT, bold = true))
         val got = dl.got
         val tot = dl.total
         val pct = if (tot > 0) (got * 100 / tot).toInt() else 0
