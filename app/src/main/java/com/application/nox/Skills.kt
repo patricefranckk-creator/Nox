@@ -355,7 +355,7 @@ class Skills(private val ctx: Context, private val library: Library) {
             val list = results.take(5).map { it.title + TurnView.SEP + it.url }
             main.post { onSources?.invoke(list) }
             used("🌐 recherche sur internet")
-            WebSearch.contextBlock(q, results, Nox.engine.contextBudget(0).coerceAtMost(5000))
+            WebSearch.contextBlock(q, results, Nox.engine.toolBudget().coerceAtMost(5000))
         },
 
         Skill("partager", "Partager & copier", "Partager ou copier un texte.",

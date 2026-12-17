@@ -544,8 +544,10 @@ class LlmEngine(
                         } else if (throwable is CancellationException) {
                             NoxLog.i("GEN", "Génération interrompue après $chars caractères")
                             post { l.onDone("interrompu") }
-                        } else if (!retried && chars == 0 && isContextFull(throwable)) {
+                        } else if (!retried && isContextFull(throwable)) {
+                            // 17/12 : le résultat d'un outil (recherche web) peut déborder après une phrase déjà dite
                             NoxLog.w("GEN", "Mémoire de travail pleine : reprise sur une conversation allégée", throwable)
+                            if (chars > 0) post { l.onChunk("\n\n") }
                             busy = true
                             worker.execute { submitNow(msg, approxChars, transcript, history, l, mode, retried = true) }
                         } else if (chars == 0 && recoverToolCall(throwable, l, t0)) {
@@ -568,7 +570,14 @@ class LlmEngine(
     /** Caractères de contexte (web, bibliothèque) qu'un message peut apporter sans déborder. */
     fun contextBudget(messageChars: Int): Int = (roomAfterCompaction() - messageChars - 200).coerceAtLeast(600)
 
-    private fun isContextFull(t: Throwable) = (t.message ?: "").let { it.contains("exceeds available state", true) || it.contains("Status Code: 9") }
+    /** Place restante maintenant, avant tout compactage : ce qu'un outil peut rapporter pendant le tour. */
+    fun toolBudget(): Int =
+        minOf(contextBudget(0), (ctxTokens * CHARS_PER_TOKEN * USABLE).toInt() - charsInContext - ANSWER_RESERVE).coerceAtLeast(600)
+
+    /** Moteur 0.18 : « exceeds available state » (code 9) ; moteur 0.20 : « Not enough space left in the context window » (code 8). */
+    private fun isContextFull(t: Throwable) = (t.message ?: "").let {
+        it.contains("exceeds available state", true) || it.contains("Status Code: 9") || it.contains("space left in the context window", true)
+    }
 
     /**
      * LiteRT-LM rejette un appel d'outil mal écrit (« Failed to parse tool calls ») et renvoie le texte brut :
