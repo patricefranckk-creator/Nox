@@ -247,6 +247,18 @@ class LlmEngine(
     /** Snapdragon 6 Gen 4 : 1 + 4 cœurs performants. On laisse les petits cœurs au système et à la voix. */
     private fun bigCores(): Int = (Runtime.getRuntime().availableProcessors() - 3).coerceIn(2, 6)
 
+    /**
+     * Cœurs rapides seulement (fréquence max ≥ 85 % de la plus haute) : llama.cpp attend le fil le plus lent
+     * à chaque étape, un petit cœur en plus ralentit tout (Snapdragon 6 Gen 4 : 4 grands cœurs + 4 petits).
+     */
+    private fun fastCores(): Int {
+        val freqs = (0 until Runtime.getRuntime().availableProcessors()).mapNotNull { i ->
+            try { File("/sys/devices/system/cpu/cpu$i/cpufreq/cpuinfo_max_freq").readText().trim().toLong() } catch (_: Exception) { null }
+        }
+        val top = freqs.maxOrNull() ?: return bigCores()
+        return freqs.count { it >= top * 85 / 100 }.coerceIn(2, 6)
+    }
+
     private fun systemPrompt(withSkills: Boolean, recap: String = ""): String {
         val now = SimpleDateFormat("EEEE d MMMM yyyy, HH:mm", Locale.FRANCE).format(Date())
         val sb = StringBuilder(prefs.persona.trim())
@@ -731,13 +743,14 @@ class LlmEngine(
             return
         }
         val ctxWanted = ResourceManager.contextFor(prefs.contextTokens)
-        NoxLog.i("MOTEUR", "Moteur GGUF (llama.cpp) · module CPU ${GgufNative.cpuVariant} · contexte demandé $ctxWanted")
+        val threads = fastCores()
+        NoxLog.i("MOTEUR", "Moteur GGUF (llama.cpp) · module CPU ${GgufNative.cpuVariant} · $threads fils (cœurs rapides) · contexte demandé $ctxWanted")
         var ok = false
         for (c in linkedSetOf(ctxWanted, 4096, 2048)) {
             if (c > ctxWanted) continue
             post { onStatus("Démarrage llama.cpp (CPU, contexte $c)…") }
             val t0 = System.currentTimeMillis()
-            ok = try { GgufNative.nativeLoad(file.absolutePath, bigCores(), c) } catch (t: Throwable) { NoxLog.e("MOTEUR", "llama.cpp", t); false }
+            ok = try { GgufNative.nativeLoad(file.absolutePath, threads, c) } catch (t: Throwable) { NoxLog.e("MOTEUR", "llama.cpp", t); false }
             if (ok) {
                 NoxLog.p("MOTEUR", "Moteur GGUF prêt en ${System.currentTimeMillis() - t0} ms · ${GgufNative.nativeDescription()} · contexte ${GgufNative.nativeContextSize()}")
                 break

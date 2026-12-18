@@ -124,7 +124,7 @@ class Diagnostic(private val a: MainActivity) {
             "Mémoire & température" to ::memory,
             "Stockage" to ::storage,
             "Modèles installés" to ::models,
-            "Moteur Gemma" to ::engine,
+            "Moteur" to ::engine,
             "Génération (test réel)" to ::generation,
             "Calculatrice" to ::math,
             "Aiguillage des messages" to ::router,
@@ -254,12 +254,14 @@ class Diagnostic(private val a: MainActivity) {
                 (if (s.cpuOnly) " · CPU seul" else "") + " · contexte max ${s.maxCtx}")
             if (f.exists() && !ok) c.warn("${s.file} incomplet (${NoxLog.gb(f.length())}) : téléchargement interrompu ?")
         }
+        val ggufs = store.localModels().filter { it.name.endsWith(".gguf", ignoreCase = true) }
+        ggufs.forEach { c.line("● ${it.name} · ${NoxLog.gb(it.length())} · GGUF (llama.cpp)") }
         val e = store.embedFile()
         c.line("Embedding : ${store.embedSpec.file} · ${if (e != null) "installé (${NoxLog.gb(e.length())})" else "absent"}")
         c.line("Modèle choisi : ${Nox.prefs.modelPath.ifBlank { "(aucun)" }}")
-        if (installed == 0) c.fail("Aucun modèle Gemma installé")
+        if (installed == 0 && ggufs.isEmpty()) c.fail("Aucun modèle installé")
         if (e == null) c.warn("EmbeddingGemma absent : la bibliothèque cherche seulement par mots-clés et ne lit pas les vecteurs Freekipedia")
-        c.summary = "$installed modèle(s) Gemma · embedding ${if (e != null) "présent" else "absent"}"
+        c.summary = "$installed Gemma · ${ggufs.size} GGUF · embedding ${if (e != null) "présent" else "absent"}"
     }
 
     private fun engine(c: Check) {
@@ -277,7 +279,7 @@ class Diagnostic(private val a: MainActivity) {
         c.line("Configurations GPU écartées (plantage du pilote) : ${Nox.prefs.gpuBad.joinToString().ifBlank { "aucune" }}")
         if (Nox.prefs.backend == "gpu" && en.backendLabel.startsWith("CPU")) c.warn("GPU choisi mais le moteur tourne en CPU")
         if (!en.ready) c.fail("Le modèle n'est pas chargé : les tests de génération seront sautés")
-        else if (en.backendLabel.contains("CPU", true)) c.warn("Le modèle tourne sur CPU : plus lent qu'en GPU")
+        else if (en.backendLabel.contains("CPU", true) && !en.gguf) c.warn("Le modèle tourne sur CPU : plus lent qu'en GPU")
         c.summary = if (en.ready) "${en.modelLabel} · ${en.backendLabel}" else "non chargé"
     }
 
