@@ -98,6 +98,30 @@ class ModelStore(private val ctx: Context) {
             "Sans censure, léger et rapide, réponses plus simples.",
             cpuOnly = true,
         ),
+        Spec(
+            "josiefied-qwen3-4b", "Josiefied Qwen3 4B  ·  le plus libre",
+            "Josiefied-Qwen3-4B-abliterated-v2.Q4_K_M.gguf",
+            "https://huggingface.co/mradermacher/Josiefied-Qwen3-4B-abliterated-v2-GGUF/resolve/main/Josiefied-Qwen3-4B-abliterated-v2.Q4_K_M.gguf",
+            2_497_281_248L,
+            "Réentraîné pour obéir sans moraliser, puis débridé.",
+            cpuOnly = true,
+        ),
+        Spec(
+            "dolphin3-llama3.2-3b", "Dolphin 3.0 Llama 3.2 3B",
+            "Dolphin3.0-Llama3.2-3B-Q4_K_M.gguf",
+            "https://huggingface.co/bartowski/Dolphin3.0-Llama3.2-3B-GGUF/resolve/main/Dolphin3.0-Llama3.2-3B-Q4_K_M.gguf",
+            2_019_382_400L,
+            "Entraîné sans refus ni sermons. Léger, français moyen.",
+            cpuOnly = true,
+        ),
+        Spec(
+            "gemma3-4b-abliterated", "Gemma 3 4B abliterated",
+            "mlabonne_gemma-3-4b-it-abliterated-Q4_K_M.gguf",
+            "https://huggingface.co/bartowski/mlabonne_gemma-3-4b-it-abliterated-GGUF/resolve/main/mlabonne_gemma-3-4b-it-abliterated-Q4_K_M.gguf",
+            2_489_894_304L,
+            "Sans censure, le meilleur français des GGUF proposés.",
+            cpuOnly = true,
+        ),
     )
 
     private val main = Handler(Looper.getMainLooper())
