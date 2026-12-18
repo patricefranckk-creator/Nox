@@ -46,4 +46,6 @@ object GgufNative {
     external fun nativeCachedTokens(): Int
     /** Jetons repris de la mémoire au dernier [nativeStart] (les autres ont été relus). */
     external fun nativeReusedTokens(): Int
+    /** Lit d'avance le début du prochain tour. @return jetons relus, ou -1. */
+    external fun nativePrefill(prefix: String): Int
 }

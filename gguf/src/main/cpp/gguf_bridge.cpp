@@ -193,20 +193,13 @@ Java_com_application_nox_gguf_GgufNative_nativeCountTokens(JNIEnv *env, jobject,
     return (jint) common_tokenize(g_ctx, jstr(env, jprompt), true, true).size();
 }
 
-// 0 : prêt à générer · -1 : erreur · -2 : le texte dépasse la mémoire de travail.
-extern "C" JNIEXPORT jint JNICALL
-Java_com_application_nox_gguf_GgufNative_nativeStart(JNIEnv *env, jobject, jstring jprompt, jint maxTokens,
-                                                    jfloat temperature, jint topK, jfloat topP) {
-    if (!g_model || !g_ctx) return -1;
-    free_turn();
-    auto tokens = common_tokenize(g_ctx, jstr(env, jprompt), true, true);
-    const int n_ctx = (int) llama_n_ctx(g_ctx);
-    if ((int) tokens.size() + 16 > n_ctx) return -2;
-
+// Met le cache KV à jour pour [tokens] : garde le début déjà lu, relit le reste.
+// Renvoie le nombre de jetons repris, ou -1 si llama.cpp refuse la lecture (cache vidé).
+int read_tokens(std::vector<llama_token> &tokens, bool need_logits) {
     size_t common = 0;
     const size_t max_common = std::min(g_cached.size(), tokens.size());
     while (common < max_common && g_cached[common] == tokens[common]) common++;
-    if (!tokens.empty() && common == tokens.size()) common = tokens.size() - 1;
+    if (need_logits && !tokens.empty() && common == tokens.size()) common = tokens.size() - 1;
     if (common < g_cached.size()) {
         if (!llama_memory_seq_rm(llama_get_memory(g_ctx), 0, (llama_pos) common, -1)) {
             llama_memory_seq_rm(llama_get_memory(g_ctx), 0, 0, -1);
@@ -216,7 +209,9 @@ Java_com_application_nox_gguf_GgufNative_nativeStart(JNIEnv *env, jobject, jstri
     for (int i = (int) common; i < (int) tokens.size(); i += kBatchSize) {
         const int n = std::min(kBatchSize, (int) tokens.size() - i);
         common_batch_clear(g_batch);
-        for (int j = 0; j < n; j++) common_batch_add(g_batch, tokens[i + j], i + j, {0}, i + j == (int) tokens.size() - 1);
+        for (int j = 0; j < n; j++) {
+            common_batch_add(g_batch, tokens[i + j], i + j, {0}, need_logits && i + j == (int) tokens.size() - 1);
+        }
         if (llama_decode(g_ctx, g_batch) != 0) {
             LOGe("lecture du prompt impossible au jeton %d", i);
             llama_memory_seq_rm(llama_get_memory(g_ctx), 0, 0, -1);
@@ -224,9 +219,23 @@ Java_com_application_nox_gguf_GgufNative_nativeStart(JNIEnv *env, jobject, jstri
             return -1;
         }
     }
-    g_reused = (int) common;
-    g_cached = std::move(tokens);
+    g_cached = tokens;
     g_pos = (llama_pos) g_cached.size();
+    return (int) common;
+}
+
+// 0 : prêt à générer · -1 : erreur · -2 : le texte dépasse la mémoire de travail.
+extern "C" JNIEXPORT jint JNICALL
+Java_com_application_nox_gguf_GgufNative_nativeStart(JNIEnv *env, jobject, jstring jprompt, jint maxTokens,
+                                                    jfloat temperature, jint topK, jfloat topP) {
+    if (!g_model || !g_ctx) return -1;
+    free_turn();
+    auto tokens = common_tokenize(g_ctx, jstr(env, jprompt), true, true);
+    const int n_ctx = (int) llama_n_ctx(g_ctx);
+    if ((int) tokens.size() + 16 > n_ctx) return -2;
+    const int common = read_tokens(tokens, true);
+    if (common < 0) return -1;
+    g_reused = common;
     g_stop_pos = std::min(g_pos + std::max(1, (int) maxTokens), (llama_pos) (n_ctx - 1));
 
     common_params_sampling sp;
@@ -275,4 +284,16 @@ Java_com_application_nox_gguf_GgufNative_nativeCachedTokens(JNIEnv *, jobject) {
 extern "C" JNIEXPORT jint JNICALL
 Java_com_application_nox_gguf_GgufNative_nativeReusedTokens(JNIEnv *, jobject) {
     return g_reused;
+}
+
+// Lit d'avance [prefix] (consigne + conversation jusqu'au prochain message) pendant que l'utilisateur
+// lit ou écrit : le tour suivant n'aura plus que son propre message à lire. Renvoie les jetons relus, ou -1.
+extern "C" JNIEXPORT jint JNICALL
+Java_com_application_nox_gguf_GgufNative_nativePrefill(JNIEnv *env, jobject, jstring jprefix) {
+    if (!g_model || !g_ctx) return -1;
+    free_turn();
+    auto tokens = common_tokenize(g_ctx, jstr(env, jprefix), true, true);
+    if ((int) tokens.size() + 16 > (int) llama_n_ctx(g_ctx)) return -1;
+    const int common = read_tokens(tokens, false);
+    return common < 0 ? -1 : (int) tokens.size() - common;
 }

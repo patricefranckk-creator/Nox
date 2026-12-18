@@ -416,6 +416,7 @@ class LlmEngine(
             if (gguf) {
                 ggufNewConversation(history)
                 post { done?.invoke() }
+                ggufWarm()
                 return@execute
             }
             try { conversation?.close() } catch (_: Throwable) {}
@@ -776,6 +777,24 @@ class LlmEngine(
         NoxLog.p("MOTEUR", "Chargement total ${loadClock.ms()} ms · ${NoxLog.memSnapshot()}")
         ready = true
         post { onResult(true, "$modelLabel · $backendLabel") }
+        ggufWarm()
+    }
+
+    /**
+     * Lit d'avance la consigne et la conversation jusqu'au prochain message, pendant que l'utilisateur lit
+     * la réponse ou écrit : sans ça, llama.cpp relisait à chaque tour la réponse précédente (le modèle de
+     * dialogue la réécrit sans le bloc de réflexion) et le 1er mot mettait 5 à 25 s. Le début commun de deux
+     * mises en forme qui ne diffèrent que par le message suivant est exactement ce qui sera réutilisé.
+     */
+    private fun ggufWarm() {
+        if (!gguf) return
+        val a = ggufPrompt("\u0001") ?: return
+        val b = ggufPrompt("\u0002") ?: return
+        val prefix = a.commonPrefixWith(b)
+        if (prefix.isEmpty()) return
+        val t0 = System.nanoTime()
+        val read = try { GgufNative.nativePrefill(prefix) } catch (t: Throwable) { NoxLog.e("GEN", "Lecture d'avance GGUF", t); -1 }
+        if (read > 0) NoxLog.i("GEN", "Lecture d'avance GGUF : $read jetons en ${(System.nanoTime() - t0) / 1_000_000} ms")
     }
 
     private fun ggufNewConversation(history: List<ChatMsg>) {
@@ -829,7 +848,7 @@ class LlmEngine(
         NoxLog.d("GEN", "Envoi GGUF ($mode, ${GgufNative.nativeCountTokens(prompt)} jetons, ${GgufNative.nativeCachedTokens()} déjà en mémoire) · ${NoxLog.memSnapshot()}")
         val tRead = System.nanoTime()
         val rc = GgufNative.nativeStart(prompt, ctxTokens, prefs.temperature, 40, 0.95f)
-        if (rc == 0) NoxLog.d("GEN", "Lecture GGUF : ${GgufNative.nativeReusedTokens()} jetons repris, le reste relu en ${(System.nanoTime() - tRead) / 1_000_000} ms")
+        if (rc == 0) NoxLog.i("GEN", "Lecture GGUF : ${GgufNative.nativeReusedTokens()} jetons repris, le reste relu en ${(System.nanoTime() - tRead) / 1_000_000} ms")
         if (rc != 0) {
             NoxLog.e("GEN", "llama.cpp refuse le tour (code $rc)")
             return fail(if (rc == -2) "Message trop long pour la mémoire de travail : raccourcis-le ou passe le contexte à 8K dans Réglages." else "Erreur du moteur GGUF")
@@ -869,6 +888,7 @@ class LlmEngine(
         val stats = stats(t0, tFirst, chars)
         record(mode, t0, tFirst, chars)
         post { l.onDone(if (stopRequested) "interrompu" else stats) }
+        ggufWarm()
     }
 
     private fun post(r: () -> Unit) = main.post(r)
