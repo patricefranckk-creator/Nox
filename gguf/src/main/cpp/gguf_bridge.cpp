@@ -35,6 +35,7 @@ llama_model *g_model = nullptr;
 llama_context *g_ctx = nullptr;
 llama_batch g_batch{};
 std::vector<llama_token> g_cached;   // exactement ce que contient le cache KV (séquence 0)
+int g_reused = 0;
 
 common_sampler *g_sampler = nullptr;
 llama_pos g_pos = 0;
@@ -223,6 +224,7 @@ Java_com_application_nox_gguf_GgufNative_nativeStart(JNIEnv *env, jobject, jstri
             return -1;
         }
     }
+    g_reused = (int) common;
     g_cached = std::move(tokens);
     g_pos = (llama_pos) g_cached.size();
     g_stop_pos = std::min(g_pos + std::max(1, (int) maxTokens), (llama_pos) (n_ctx - 1));
@@ -267,4 +269,10 @@ Java_com_application_nox_gguf_GgufNative_nativeEnd(JNIEnv *, jobject) {
 extern "C" JNIEXPORT jint JNICALL
 Java_com_application_nox_gguf_GgufNative_nativeCachedTokens(JNIEnv *, jobject) {
     return (jint) g_cached.size();
+}
+
+// Jetons de la consigne et de la conversation repris tels quels au dernier tour (le reste a été relu).
+extern "C" JNIEXPORT jint JNICALL
+Java_com_application_nox_gguf_GgufNative_nativeReusedTokens(JNIEnv *, jobject) {
+    return g_reused;
 }

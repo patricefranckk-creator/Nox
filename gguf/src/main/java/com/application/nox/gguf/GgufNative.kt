@@ -44,4 +44,6 @@ object GgufNative {
 
     /** Jetons présents dans la mémoire de travail. */
     external fun nativeCachedTokens(): Int
+    /** Jetons repris de la mémoire au dernier [nativeStart] (les autres ont été relus). */
+    external fun nativeReusedTokens(): Int
 }

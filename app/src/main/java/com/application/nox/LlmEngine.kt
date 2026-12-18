@@ -259,8 +259,12 @@ class LlmEngine(
         return freqs.count { it >= top * 85 / 100 }.coerceIn(2, 6)
     }
 
-    private fun systemPrompt(withSkills: Boolean, recap: String = ""): String {
-        val now = SimpleDateFormat("EEEE d MMMM yyyy, HH:mm", Locale.FRANCE).format(Date())
+    /**
+     * [withTime] : l'heure change chaque minute. En GGUF, elle est laissée de côté pour que llama.cpp
+     * réutilise la consigne déjà lue (sinon chaque nouvelle conversation la relit : 30 à 45 s sur CPU).
+     */
+    private fun systemPrompt(withSkills: Boolean, recap: String = "", withTime: Boolean = true): String {
+        val now = SimpleDateFormat(if (withTime) "EEEE d MMMM yyyy, HH:mm" else "EEEE d MMMM yyyy", Locale.FRANCE).format(Date())
         val sb = StringBuilder(prefs.persona.trim())
         sb.append("\n\nNous sommes le ").append(now).append('.')
         // Banc du 01/12 (3) : Gemma finissait presque chaque réponse par « Est-ce que tu veux que je fasse autre chose »
@@ -779,7 +783,7 @@ class LlmEngine(
         val k = keepHistory(history, 0)
         // Qwen3 réfléchit longuement avant chaque réponse : coupé (le filtre masquerait de toute façon la réflexion)
         val noThink = if (GgufNative.nativeDescription().startsWith("qwen3", ignoreCase = true)) "\n/no_think" else ""
-        ggufSystem = systemPrompt(false, k.recap) + noThink
+        ggufSystem = systemPrompt(false, k.recap, withTime = false) + noThink
         ggufTurns.clear()
         ggufTurns.addAll(k.messages.map { ChatMsg(it.fromUser, it.text, it.time) })
         skills.conversationStart = k.messages.firstOrNull()?.time ?: System.currentTimeMillis()
@@ -823,7 +827,9 @@ class LlmEngine(
         }
         if (dropped > 0) NoxLog.i("MOTEUR", "Mémoire de travail GGUF pleine : $dropped message(s) ancien(s) retiré(s)")
         NoxLog.d("GEN", "Envoi GGUF ($mode, ${GgufNative.nativeCountTokens(prompt)} jetons, ${GgufNative.nativeCachedTokens()} déjà en mémoire) · ${NoxLog.memSnapshot()}")
+        val tRead = System.nanoTime()
         val rc = GgufNative.nativeStart(prompt, ctxTokens, prefs.temperature, 40, 0.95f)
+        if (rc == 0) NoxLog.d("GEN", "Lecture GGUF : ${GgufNative.nativeReusedTokens()} jetons repris, le reste relu en ${(System.nanoTime() - tRead) / 1_000_000} ms")
         if (rc != 0) {
             NoxLog.e("GEN", "llama.cpp refuse le tour (code $rc)")
             return fail(if (rc == -2) "Message trop long pour la mémoire de travail : raccourcis-le ou passe le contexte à 8K dans Réglages." else "Erreur du moteur GGUF")
