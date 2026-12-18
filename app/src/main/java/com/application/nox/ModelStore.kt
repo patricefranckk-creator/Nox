@@ -33,6 +33,8 @@ class ModelStore(private val ctx: Context) {
         val minBytes: Long = (sizeBytes * 0.9).toLong(),
         /** La dernière version publiée par Google, quand elle diffère de [url] (à essayer, gardée à part). */
         val latestUrl: String? = null,
+        /** Anciens noms du même modèle (versions déjà proposées avant), toujours reconnus. */
+        val alsoFiles: List<String> = emptyList(),
     )
 
     /*
@@ -76,51 +78,60 @@ class ModelStore(private val ctx: Context) {
     fun embedFile(): File? = fileFor(embedSpec).takeIf { isInstalled(embedSpec) && downloadOf(embedSpec)?.active != true }
 
     fun specForFile(name: String): Spec? =
-        catalog.firstOrNull { it.file == name || latestFileOf(it) == name } ?: ggufSuggestions.firstOrNull { it.file == name }
+        catalog.firstOrNull { it.file == name || latestFileOf(it) == name } ?: ggufSuggestions.firstOrNull { it.file == name || name in it.alsoFiles }
 
     private fun isEmbedding(name: String) = name.lowercase().contains("embedding")
 
-    /** Modèles GGUF sans censure proposés (llama.cpp, CPU, texte seul). */
+    /**
+     * Modèles GGUF sans censure proposés (llama.cpp, CPU, texte seul), au format Q4_0 : llama.cpp le
+     * réorganise au chargement pour les instructions i8mm/dotprod des processeurs ARM récents, et lit
+     * alors le texte 2 à 3 fois plus vite qu'en Q4_K_M, pour une qualité à peine inférieure.
+     */
     val ggufSuggestions = listOf(
         Spec(
             "qwen3-4b-abliterated", "Qwen3 4B abliterated",
-            "mlabonne_Qwen3-4B-abliterated-Q4_K_M.gguf",
-            "https://huggingface.co/bartowski/mlabonne_Qwen3-4B-abliterated-GGUF/resolve/main/mlabonne_Qwen3-4B-abliterated-Q4_K_M.gguf",
-            2_497_280_544L,
+            "mlabonne_Qwen3-4B-abliterated-Q4_0.gguf",
+            "https://huggingface.co/bartowski/mlabonne_Qwen3-4B-abliterated-GGUF/resolve/main/mlabonne_Qwen3-4B-abliterated-Q4_0.gguf",
+            2_375_772_704L,
             "Sans censure, bon français, plus lent que Gemma (CPU).",
             cpuOnly = true,
+            alsoFiles = listOf("mlabonne_Qwen3-4B-abliterated-Q4_K_M.gguf"),
         ),
         Spec(
             "qwen3-1.7b-abliterated", "Qwen3 1.7B abliterated",
-            "mlabonne_Qwen3-1.7B-abliterated-Q4_K_M.gguf",
-            "https://huggingface.co/bartowski/mlabonne_Qwen3-1.7B-abliterated-GGUF/resolve/main/mlabonne_Qwen3-1.7B-abliterated-Q4_K_M.gguf",
-            1_107_408_832L,
+            "mlabonne_Qwen3-1.7B-abliterated-Q4_0.gguf",
+            "https://huggingface.co/bartowski/mlabonne_Qwen3-1.7B-abliterated-GGUF/resolve/main/mlabonne_Qwen3-1.7B-abliterated-Q4_0.gguf",
+            1_056_782_272L,
             "Sans censure, léger et rapide, réponses plus simples.",
             cpuOnly = true,
+            alsoFiles = listOf("mlabonne_Qwen3-1.7B-abliterated-Q4_K_M.gguf"),
         ),
         Spec(
             "josiefied-qwen3-4b", "Josiefied Qwen3 4B  ·  le plus libre",
-            "Josiefied-Qwen3-4B-abliterated-v2.Q4_K_M.gguf",
-            "https://huggingface.co/mradermacher/Josiefied-Qwen3-4B-abliterated-v2-GGUF/resolve/main/Josiefied-Qwen3-4B-abliterated-v2.Q4_K_M.gguf",
-            2_497_281_248L,
+            "Josiefied-Qwen3-4B-abliterated-v2.i1-Q4_0.gguf",
+            "https://huggingface.co/mradermacher/Josiefied-Qwen3-4B-abliterated-v2-i1-GGUF/resolve/main/Josiefied-Qwen3-4B-abliterated-v2.i1-Q4_0.gguf",
+            2_375_773_664L,
             "Réentraîné pour obéir sans moraliser, puis débridé.",
             cpuOnly = true,
+            alsoFiles = listOf("Josiefied-Qwen3-4B-abliterated-v2.Q4_K_M.gguf"),
         ),
         Spec(
             "dolphin3-llama3.2-3b", "Dolphin 3.0 Llama 3.2 3B",
-            "Dolphin3.0-Llama3.2-3B-Q4_K_M.gguf",
-            "https://huggingface.co/bartowski/Dolphin3.0-Llama3.2-3B-GGUF/resolve/main/Dolphin3.0-Llama3.2-3B-Q4_K_M.gguf",
-            2_019_382_400L,
+            "Dolphin3.0-Llama3.2-3B-Q4_0.gguf",
+            "https://huggingface.co/bartowski/Dolphin3.0-Llama3.2-3B-GGUF/resolve/main/Dolphin3.0-Llama3.2-3B-Q4_0.gguf",
+            1_921_913_984L,
             "Entraîné sans refus ni sermons. Léger, français moyen.",
             cpuOnly = true,
+            alsoFiles = listOf("Dolphin3.0-Llama3.2-3B-Q4_K_M.gguf"),
         ),
         Spec(
             "gemma3-4b-abliterated", "Gemma 3 4B abliterated",
-            "mlabonne_gemma-3-4b-it-abliterated-Q4_K_M.gguf",
-            "https://huggingface.co/bartowski/mlabonne_gemma-3-4b-it-abliterated-GGUF/resolve/main/mlabonne_gemma-3-4b-it-abliterated-Q4_K_M.gguf",
-            2_489_894_304L,
+            "mlabonne_gemma-3-4b-it-abliterated-Q4_0.gguf",
+            "https://huggingface.co/bartowski/mlabonne_gemma-3-4b-it-abliterated-GGUF/resolve/main/mlabonne_gemma-3-4b-it-abliterated-Q4_0.gguf",
+            2_370_065_824L,
             "Sans censure, le meilleur français des GGUF proposés.",
             cpuOnly = true,
+            alsoFiles = listOf("mlabonne_gemma-3-4b-it-abliterated-Q4_K_M.gguf"),
         ),
     )
 

@@ -10,6 +10,7 @@
 #include <jni.h>
 #include <android/log.h>
 #include <algorithm>
+#include <atomic>
 #include <mutex>
 #include <string>
 #include <vector>
@@ -36,6 +37,8 @@ llama_context *g_ctx = nullptr;
 llama_batch g_batch{};
 std::vector<llama_token> g_cached;   // exactement ce que contient le cache KV (séquence 0)
 int g_reused = 0;
+// Demande d'arrêt : llama.cpp la consulte entre deux blocs de calcul, même pendant la lecture du texte.
+std::atomic<bool> g_abort{false};
 
 common_sampler *g_sampler = nullptr;
 llama_pos g_pos = 0;
@@ -131,7 +134,21 @@ Java_com_application_nox_gguf_GgufNative_nativeLoad(JNIEnv *env, jobject, jstrin
     cp.n_ubatch = kBatchSize;
     cp.n_threads = std::max(1, (int) nThreads);
     cp.n_threads_batch = cp.n_threads;
+    cp.abort_callback = [](void *) { return g_abort.load(); };
+    cp.abort_callback_data = nullptr;
+    // Mémoire de la conversation en 8 bits au lieu de 16 : moitié moins de RAM (≈ 290 Mo de moins pour un
+    // 4B en 4096 jetons), qualité quasi identique ; l'attention « flash » est obligatoire pour ce format.
+    cp.flash_attn_type = LLAMA_FLASH_ATTN_TYPE_ENABLED;
+    cp.type_k = GGML_TYPE_Q8_0;
+    cp.type_v = GGML_TYPE_Q8_0;
     g_ctx = llama_init_from_model(g_model, cp);
+    if (!g_ctx) {
+        LOGe("mémoire 8 bits refusée : retour au format 16 bits");
+        cp.flash_attn_type = LLAMA_FLASH_ATTN_TYPE_AUTO;
+        cp.type_k = GGML_TYPE_F16;
+        cp.type_v = GGML_TYPE_F16;
+        g_ctx = llama_init_from_model(g_model, cp);
+    }
     if (!g_ctx) { LOGe("contexte impossible (mémoire ?)"); free_all(); return JNI_FALSE; }
     g_batch = llama_batch_init(kBatchSize, 0, 1);
     LOGi("modèle prêt : %s (cpu %s, contexte %d)", path.c_str(), g_cpu_variant.c_str(), (int) llama_n_ctx(g_ctx));
@@ -212,7 +229,15 @@ int read_tokens(std::vector<llama_token> &tokens, bool need_logits) {
         for (int j = 0; j < n; j++) {
             common_batch_add(g_batch, tokens[i + j], i + j, {0}, need_logits && i + j == (int) tokens.size() - 1);
         }
-        if (llama_decode(g_ctx, g_batch) != 0) {
+        const int rc = llama_decode(g_ctx, g_batch);
+        if (rc == 2) {
+            // arrêt demandé : on garde ce qui a été lu jusque-là, le tour suivant reprendra d'ici
+            llama_memory_seq_rm(llama_get_memory(g_ctx), 0, i, -1);
+            g_cached.assign(tokens.begin(), tokens.begin() + i);
+            g_pos = (llama_pos) g_cached.size();
+            return -1;
+        }
+        if (rc != 0) {
             LOGe("lecture du prompt impossible au jeton %d", i);
             llama_memory_seq_rm(llama_get_memory(g_ctx), 0, 0, -1);
             g_cached.clear();
@@ -230,6 +255,7 @@ Java_com_application_nox_gguf_GgufNative_nativeStart(JNIEnv *env, jobject, jstri
                                                     jfloat temperature, jint topK, jfloat topP) {
     if (!g_model || !g_ctx) return -1;
     free_turn();
+    g_abort = false;
     auto tokens = common_tokenize(g_ctx, jstr(env, jprompt), true, true);
     const int n_ctx = (int) llama_n_ctx(g_ctx);
     if ((int) tokens.size() + 16 > n_ctx) return -2;
@@ -260,7 +286,12 @@ Java_com_application_nox_gguf_GgufNative_nativeNext(JNIEnv *env, jobject) {
     if (llama_vocab_is_eog(llama_model_get_vocab(g_model), tok)) return nullptr;
     common_batch_clear(g_batch);
     common_batch_add(g_batch, tok, g_pos, {0}, true);
-    if (llama_decode(g_ctx, g_batch) != 0) { LOGe("génération impossible à la position %d", (int) g_pos); return nullptr; }
+    if (llama_decode(g_ctx, g_batch) != 0) {
+        // arrêt ou erreur : le cache doit rester exactement égal à g_cached
+        llama_memory_seq_rm(llama_get_memory(g_ctx), 0, g_pos, -1);
+        if (!g_abort) LOGe("génération impossible à la position %d", (int) g_pos);
+        return nullptr;
+    }
     g_pos++;
     g_cached.push_back(tok);
     g_pending_utf8 += common_token_to_piece(g_ctx, tok);
@@ -292,8 +323,15 @@ extern "C" JNIEXPORT jint JNICALL
 Java_com_application_nox_gguf_GgufNative_nativePrefill(JNIEnv *env, jobject, jstring jprefix) {
     if (!g_model || !g_ctx) return -1;
     free_turn();
+    g_abort = false;
     auto tokens = common_tokenize(g_ctx, jstr(env, jprefix), true, true);
     if ((int) tokens.size() + 16 > (int) llama_n_ctx(g_ctx)) return -1;
     const int common = read_tokens(tokens, false);
     return common < 0 ? -1 : (int) tokens.size() - common;
+}
+
+// Interrompt la lecture ou la génération en cours (bouton stop, banc d'essai, déchargement).
+extern "C" JNIEXPORT void JNICALL
+Java_com_application_nox_gguf_GgufNative_nativeAbort(JNIEnv *, jobject) {
+    g_abort = true;
 }

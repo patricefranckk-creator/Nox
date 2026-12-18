@@ -705,6 +705,7 @@ class LlmEngine(
     fun stop() {
         stopRequested = true
         try { conversation?.cancelProcess() } catch (_: Throwable) {}
+        if (gguf) try { GgufNative.nativeAbort() } catch (_: Throwable) {}
     }
 
     /** Libère le modèle (mémoire) sans arrêter le moteur : un load() le recharge ensuite. [done] sur le fil principal. */

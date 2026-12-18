@@ -48,4 +48,6 @@ object GgufNative {
     external fun nativeReusedTokens(): Int
     /** Lit d'avance le début du prochain tour. @return jetons relus, ou -1. */
     external fun nativePrefill(prefix: String): Int
+    /** Interrompt la lecture ou la génération en cours (sûr depuis n'importe quel fil). */
+    external fun nativeAbort()
 }

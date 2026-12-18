@@ -210,7 +210,9 @@ class ModelsDialog(private val a: MainActivity) {
     private fun fileCard(f: File): View {
         val active = a.prefs.modelPath == f.absolutePath
         val box = cardBox(active)
-        box.addView(a.text(f.nameWithoutExtension, 15f, Ui.TEXT, bold = true))
+        val old = store.specForFile(f.name)?.takeIf { f.name in it.alsoFiles }
+        box.addView(a.text(old?.let { "${it.title.substringBefore("  ")} · version Q4_K_M" } ?: f.nameWithoutExtension, 15f, Ui.TEXT, bold = true))
+        if (old != null) box.addView(a.text("Plus lente que la version Q4_0 proposée plus haut : tu peux la remplacer.", 12f, Ui.MUTED))
         box.addView(a.text(ModelStore.human(f.length()), 12.5f, Ui.MUTED).apply { setPadding(0, a.dp(2), 0, a.dp(8)) })
         box.addView(row(
             a.pillButton(if (active) "✓ Actif" else "Utiliser", filled = !active) { if (!active) use(f) },
