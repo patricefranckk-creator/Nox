@@ -150,6 +150,10 @@ class Prefs(ctx: Context) {
         set(v) { sp.edit().putString("gpu_pending", v).commit() }
 
     /** Configurations GPU qui ont fait planter le pilote : la cascade les saute. */
+    /** Fils retenus par le réglage automatique pour un modèle GGUF : « écriture,lecture », vide si jamais mesuré. */
+    fun ggufThreads(file: String): String = sp.getString("gguf_threads_$file", "") ?: ""
+    fun setGgufThreads(file: String, v: String) { sp.edit().putString("gguf_threads_$file", v).apply() }
+
     var gpuBad: Set<String>
         get() = sp.getStringSet("gpu_bad", emptySet())?.toSet() ?: emptySet()
         set(v) { sp.edit().putStringSet("gpu_bad", v).commit() }

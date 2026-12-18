@@ -34,7 +34,7 @@ object GgufNative {
 
     external fun nativeCountTokens(prompt: String): Int
 
-    /** 0 : prêt · -1 : erreur · -2 : trop long pour la mémoire de travail. */
+    /** 0 : prêt · -1 : erreur · -2 : trop long pour la mémoire de travail · -3 : arrêt demandé. */
     external fun nativeStart(prompt: String, maxTokens: Int, temperature: Float, topK: Int, topP: Float): Int
 
     /** Morceau suivant, "" en attente d'un caractère complet, null à la fin. */
@@ -50,4 +50,8 @@ object GgufNative {
     external fun nativePrefill(prefix: String): Int
     /** Interrompt la lecture ou la génération en cours (sûr depuis n'importe quel fil). */
     external fun nativeAbort()
+    /** Vitesse avec [nThreads] fils : [lecture, écriture] en jetons/s, ou null. Vide la mémoire de travail. */
+    external fun nativeBench(nThreads: Int): FloatArray?
+    /** Fils pour écrire ([gen]) et pour lire ([batch]). */
+    external fun nativeSetThreads(gen: Int, batch: Int)
 }

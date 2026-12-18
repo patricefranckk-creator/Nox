@@ -335,8 +335,8 @@ class LlmEngine(
     /** Derniers messages repris mot pour mot, résumé des précédents, et leur poids en caractères. */
     private class Kept(val messages: List<ChatMsg>, val recap: String, val chars: Int)
 
-    private fun keepHistory(history: List<ChatMsg>, reserve: Int): Kept {
-        val budgetChars = minOf((ctxTokens * CHARS_PER_TOKEN * 0.40).toInt(), roomAfterCompaction() - reserve).coerceAtLeast(0)
+    private fun keepHistory(history: List<ChatMsg>, reserve: Int, maxChars: Int = Int.MAX_VALUE): Kept {
+        val budgetChars = minOf((ctxTokens * CHARS_PER_TOKEN * 0.40).toInt(), roomAfterCompaction() - reserve, maxChars).coerceAtLeast(0)
         val kept = ArrayList<ChatMsg>()
         var used = 0
         val usable = history.filter { it.text.isNotBlank() }
@@ -443,6 +443,7 @@ class LlmEngine(
                 lastRagMs = 0; lastRagHits = 0
                 if (!contextTitles.isNullOrEmpty()) post { l.onContext(contextTitles) }
                 val room = (roomAfterCompaction() - text.length - 200).coerceAtLeast(600)
+                    .let { if (gguf) minOf(it, GGUF_CONTEXT_CHARS) else it }
                 val ctxText = if (context.length <= room) context else {
                     NoxLog.i("GEN", "Contexte réduit de ${context.length} à $room caractères (mémoire de travail ${ctxTokens} jetons)")
                     context.take(room).substringBeforeLast('\n').ifBlank { context.take(room) }
@@ -461,7 +462,11 @@ class LlmEngine(
             if (hits.isNotEmpty()) NoxLog.i("RAG", "Injection auto ${hits.size} extrait(s) en $lastRagMs ms : " + hits.joinToString(" | ") { "${it.chunk.title.take(30)} (${it.why})" })
             else if (!rag) NoxLog.d("RAG", "Message parlé : pas de fiches (seulement si demandé)")
             else NoxLog.d("RAG", "Rien d'assez pertinent ($lastRagMs ms)")
-            val ctxBlock = library.contextBlock(hits)
+            val ctxBlock = library.contextBlock(hits).let { b ->
+                if (!gguf || b.length <= GGUF_CONTEXT_CHARS) b
+                else b.take(GGUF_CONTEXT_CHARS).substringBeforeLast('\n').ifBlank { b.take(GGUF_CONTEXT_CHARS) }
+                    .also { NoxLog.i("GEN", "GGUF : extraits réduits de ${b.length} à ${it.length} caractères (lecture lente sur processeur)") }
+            }
             heavyChars = ctxBlock.length
             if (hits.isNotEmpty()) { val titles = hits.map { it.chunk.title }; post { l.onContext(titles) } }
             val asked = if (hint != null && skillsActive) "$text\n(outil adapté : « $hint »)" else text
@@ -767,6 +772,7 @@ class LlmEngine(
             post { onResult(false, "Impossible de charger ${file.name} : fichier GGUF abîmé, architecture inconnue de llama.cpp ou mémoire insuffisante.") }
             return
         }
+        tuneThreads(file, onStatus)
         gguf = true
         ctxTokens = GgufNative.nativeContextSize()
         audioReady = false
@@ -798,9 +804,46 @@ class LlmEngine(
         if (read > 0) NoxLog.i("GEN", "Lecture d'avance GGUF : $read jetons en ${(System.nanoTime() - t0) / 1_000_000} ms")
     }
 
+    /**
+     * Réglage automatique des fils, une fois par modèle : llama.cpp attend le fil le plus lent à chaque étape,
+     * et le meilleur nombre dépend de la puce et de la façon dont Android répartit les cœurs. Chaque essai lit
+     * 32 jetons puis en écrit 8 ; le meilleur nombre pour écrire et le meilleur pour lire sont gardés à part.
+     */
+    private fun tuneThreads(file: File, onStatus: (String) -> Unit) {
+        val saved = prefs.ggufThreads(file.name).split(',').mapNotNull { it.toIntOrNull() }
+        if (saved.size == 2) {
+            GgufNative.nativeSetThreads(saved[0], saved[1])
+            NoxLog.i("MOTEUR", "GGUF : ${saved[0]} fils pour écrire, ${saved[1]} pour lire (réglage mémorisé)")
+            return
+        }
+        val cpus = Runtime.getRuntime().availableProcessors()
+        val tries = (listOf(2, 3, 4, 6, 8) + fastCores()).filter { it <= cpus }.distinct().sorted()
+        post { onStatus("Réglage des cœurs pour ce modèle (une seule fois, environ 20 s)…") }
+        val clock = NoxLog.chrono()
+        GgufNative.nativeBench(fastCores())  // échauffement : le premier passage charge le modèle en mémoire
+        var bestGen = 0 to 0f
+        var bestRead = 0 to 0f
+        val lines = ArrayList<String>()
+        for (n in tries) {
+            val r = GgufNative.nativeBench(n) ?: continue
+            lines += String.format(Locale.FRANCE, "%d fils : lecture %.1f, écriture %.1f jetons/s", n, r[0], r[1])
+            if (r[1] > bestGen.second) bestGen = n to r[1]
+            if (r[0] > bestRead.second) bestRead = n to r[0]
+        }
+        if (bestGen.first == 0 || bestRead.first == 0) {
+            NoxLog.w("MOTEUR", "GGUF : réglage des cœurs impossible, ${fastCores()} fils gardés")
+            GgufNative.nativeSetThreads(fastCores(), fastCores())
+            return
+        }
+        GgufNative.nativeSetThreads(bestGen.first, bestRead.first)
+        prefs.setGgufThreads(file.name, "${bestGen.first},${bestRead.first}")
+        NoxLog.p("MOTEUR", "GGUF : réglage des cœurs en ${clock.ms()} ms · ${lines.joinToString(" · ")} · retenu ${bestGen.first} fils pour écrire, ${bestRead.first} pour lire")
+    }
+
     private fun ggufNewConversation(history: List<ChatMsg>) {
         baseChars = systemPrompt(false).length
-        val k = keepHistory(history, 0)
+        // llama.cpp lit ~15-20 jetons/s sur processeur : au chargement, l'historique repris reste court
+        val k = keepHistory(history, 0, GGUF_HISTORY_CHARS)
         // Qwen3 réfléchit longuement avant chaque réponse : coupé (le filtre masquerait de toute façon la réflexion)
         val noThink = if (GgufNative.nativeDescription().startsWith("qwen3", ignoreCase = true)) "\n/no_think" else ""
         ggufSystem = systemPrompt(false, k.recap, withTime = false) + noThink
@@ -850,6 +893,13 @@ class LlmEngine(
         val tRead = System.nanoTime()
         val rc = GgufNative.nativeStart(prompt, ctxTokens, prefs.temperature, 40, 0.95f)
         if (rc == 0) NoxLog.i("GEN", "Lecture GGUF : ${GgufNative.nativeReusedTokens()} jetons repris, le reste relu en ${(System.nanoTime() - tRead) / 1_000_000} ms")
+        if (rc == -3) {
+            NoxLog.i("GEN", "Lecture GGUF interrompue")
+            busy = false
+            inference?.release()
+            post { l.onDone("interrompu") }
+            return
+        }
         if (rc != 0) {
             NoxLog.e("GEN", "llama.cpp refuse le tour (code $rc)")
             return fail(if (rc == -2) "Message trop long pour la mémoire de travail : raccourcis-le ou passe le contexte à 8K dans Réglages." else "Erreur du moteur GGUF")
@@ -912,6 +962,10 @@ class LlmEngine(
         private const val AUDIO_TOKENS_PER_S = 12
         /** Place gardée pour la réponse d'un modèle GGUF, en jetons. */
         private const val GGUF_ANSWER_TOKENS = 512
+        /** En GGUF, extraits (bibliothèque, internet) limités : llama.cpp les lit à ~15-20 jetons/s sur processeur. */
+        private const val GGUF_CONTEXT_CHARS = 2000
+        /** En GGUF, historique repris à l'ouverture (~500 jetons, relus en 25-35 s pendant que tu lis). */
+        private const val GGUF_HISTORY_CHARS = 1800
 
         /**
 

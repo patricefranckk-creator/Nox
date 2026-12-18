@@ -11,6 +11,7 @@
 #include <android/log.h>
 #include <algorithm>
 #include <atomic>
+#include <chrono>
 #include <mutex>
 #include <string>
 #include <vector>
@@ -211,7 +212,7 @@ Java_com_application_nox_gguf_GgufNative_nativeCountTokens(JNIEnv *env, jobject,
 }
 
 // Met le cache KV à jour pour [tokens] : garde le début déjà lu, relit le reste.
-// Renvoie le nombre de jetons repris, ou -1 si llama.cpp refuse la lecture (cache vidé).
+// Renvoie le nombre de jetons repris, -1 si llama.cpp refuse la lecture (cache vidé), -3 si arrêt demandé.
 int read_tokens(std::vector<llama_token> &tokens, bool need_logits) {
     size_t common = 0;
     const size_t max_common = std::min(g_cached.size(), tokens.size());
@@ -235,7 +236,7 @@ int read_tokens(std::vector<llama_token> &tokens, bool need_logits) {
             llama_memory_seq_rm(llama_get_memory(g_ctx), 0, i, -1);
             g_cached.assign(tokens.begin(), tokens.begin() + i);
             g_pos = (llama_pos) g_cached.size();
-            return -1;
+            return -3;
         }
         if (rc != 0) {
             LOGe("lecture du prompt impossible au jeton %d", i);
@@ -249,7 +250,7 @@ int read_tokens(std::vector<llama_token> &tokens, bool need_logits) {
     return (int) common;
 }
 
-// 0 : prêt à générer · -1 : erreur · -2 : le texte dépasse la mémoire de travail.
+// 0 : prêt à générer · -1 : erreur · -2 : le texte dépasse la mémoire de travail · -3 : arrêt demandé.
 extern "C" JNIEXPORT jint JNICALL
 Java_com_application_nox_gguf_GgufNative_nativeStart(JNIEnv *env, jobject, jstring jprompt, jint maxTokens,
                                                     jfloat temperature, jint topK, jfloat topP) {
@@ -260,7 +261,7 @@ Java_com_application_nox_gguf_GgufNative_nativeStart(JNIEnv *env, jobject, jstri
     const int n_ctx = (int) llama_n_ctx(g_ctx);
     if ((int) tokens.size() + 16 > n_ctx) return -2;
     const int common = read_tokens(tokens, true);
-    if (common < 0) return -1;
+    if (common < 0) return common;
     g_reused = common;
     g_stop_pos = std::min(g_pos + std::max(1, (int) maxTokens), (llama_pos) (n_ctx - 1));
 
@@ -334,4 +335,49 @@ Java_com_application_nox_gguf_GgufNative_nativePrefill(JNIEnv *env, jobject, jst
 extern "C" JNIEXPORT void JNICALL
 Java_com_application_nox_gguf_GgufNative_nativeAbort(JNIEnv *, jobject) {
     g_abort = true;
+}
+
+// Mesure, pour [nThreads] fils, la vitesse de lecture (jetons/s, bloc de 32) et d'écriture (jetons/s, un par un).
+// À lancer juste après le chargement, cache vide : il est vidé à la fin. Renvoie {lecture, écriture} ou null.
+extern "C" JNIEXPORT jfloatArray JNICALL
+Java_com_application_nox_gguf_GgufNative_nativeBench(JNIEnv *env, jobject, jint nThreads) {
+    if (!g_model || !g_ctx) return nullptr;
+    free_turn();
+    g_abort = false;
+    auto *mem = llama_get_memory(g_ctx);
+    llama_memory_seq_rm(mem, 0, 0, -1);
+    g_cached.clear();
+    g_pos = 0;
+    auto tokens = common_tokenize(g_ctx,
+        "Bonjour, voici un petit texte pour mesurer la vitesse du processeur. Il parle de la mer, des montagnes, "
+        "du vent et des saisons qui passent sur la ville, puis des gens qui se retrouvent le soir pour discuter.", true, true);
+    if (tokens.size() < 40) return nullptr;
+    const int n_prompt = 32, n_gen = 8;
+    llama_set_n_threads(g_ctx, nThreads, nThreads);
+    using clk = std::chrono::steady_clock;
+    common_batch_clear(g_batch);
+    for (int j = 0; j < n_prompt; j++) common_batch_add(g_batch, tokens[j], j, {0}, j == n_prompt - 1);
+    const auto t0 = clk::now();
+    bool ok = llama_decode(g_ctx, g_batch) == 0;
+    const auto t1 = clk::now();
+    for (int j = 0; ok && j < n_gen; j++) {
+        common_batch_clear(g_batch);
+        common_batch_add(g_batch, tokens[n_prompt + j], n_prompt + j, {0}, true);
+        ok = llama_decode(g_ctx, g_batch) == 0;
+    }
+    const auto t2 = clk::now();
+    llama_memory_seq_rm(mem, 0, 0, -1);
+    if (!ok) return nullptr;
+    const double read_s = std::chrono::duration<double>(t1 - t0).count();
+    const double gen_s = std::chrono::duration<double>(t2 - t1).count();
+    jfloat out[2] = { (jfloat) (n_prompt / std::max(read_s, 1e-3)), (jfloat) (n_gen / std::max(gen_s, 1e-3)) };
+    jfloatArray arr = env->NewFloatArray(2);
+    env->SetFloatArrayRegion(arr, 0, 2, out);
+    return arr;
+}
+
+// Fils utilisés pour écrire (un jeton à la fois) et pour lire (blocs).
+extern "C" JNIEXPORT void JNICALL
+Java_com_application_nox_gguf_GgufNative_nativeSetThreads(JNIEnv *, jobject, jint gen, jint batch) {
+    if (g_ctx) llama_set_n_threads(g_ctx, std::max(1, (int) gen), std::max(1, (int) batch));
 }
