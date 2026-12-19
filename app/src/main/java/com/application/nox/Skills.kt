@@ -230,7 +230,13 @@ class Skills(private val ctx: Context, private val library: Library) {
             val best = pm.queryIntentActivities(Intent(Intent.ACTION_MAIN).addCategory(Intent.CATEGORY_LAUNCHER), 0)
                 .map { it to norm(it.loadLabel(pm).toString()) }
                 .filter { (_, l) -> l.isNotEmpty() && (l.contains(q) || q.contains(l)) }
-                .minByOrNull { (_, l) -> l.length }?.first ?: return@Skill "Aucune application « $raw » trouvée."
+                .minByOrNull { (_, l) -> l.length }?.first
+            if (best == null) {
+                val url = siteUrl(raw, q) ?: return@Skill "Je n'ai trouvé ni appli ni site « $raw » sur ce téléphone."
+                start(Intent(Intent.ACTION_VIEW, Uri.parse(url)))
+                used("🌐 ${Uri.parse(url).host}")
+                return@Skill "Pas d'appli « $raw » : je l'ai ouvert dans le navigateur."
+            }
             val label = best.loadLabel(pm).toString()
             start(pm.getLaunchIntentForPackage(best.activityInfo.packageName) ?: return@Skill "Impossible d'ouvrir $label.")
             used("📲 $label"); "$label ouverte."
@@ -564,6 +570,34 @@ class Skills(private val ctx: Context, private val library: Library) {
      * Pages des réglages et applis de base : « accessibilité », « paramètres des notifications », « mode avion »,
      * « galerie »… [q] est normalisé (minuscules, sans accents ni espaces). Null si ce n'est pas une page connue.
      */
+    /** Site à ouvrir dans le navigateur quand l'appli n'est pas installée : adresse écrite, ou site connu. */
+    private fun siteUrl(raw: String, q: String): String? {
+        Regex("^(?:https?://)?((?:[a-z0-9-]+\\.)+[a-z]{2,})(/\\S*)?$").find(raw.trim().lowercase())?.let { return "https://${it.groupValues[1]}${it.groupValues[2]}" }
+        return when (q) {
+            "github" -> "https://github.com"
+            "youtube" -> "https://www.youtube.com"
+            "wikipedia", "wikipedie" -> "https://fr.wikipedia.org"
+            "google" -> "https://www.google.com"
+            "chatgpt" -> "https://chatgpt.com"
+            "claude" -> "https://claude.ai"
+            "facebook" -> "https://www.facebook.com"
+            "instagram" -> "https://www.instagram.com"
+            "twitter", "x" -> "https://x.com"
+            "linkedin" -> "https://www.linkedin.com"
+            "reddit" -> "https://www.reddit.com"
+            "tiktok" -> "https://www.tiktok.com"
+            "amazon" -> "https://www.amazon.fr"
+            "leboncoin" -> "https://www.leboncoin.fr"
+            "netflix" -> "https://www.netflix.com"
+            "deezer" -> "https://www.deezer.com"
+            "spotify" -> "https://open.spotify.com"
+            "huggingface" -> "https://huggingface.co"
+            "googlemaps", "maps" -> "https://maps.google.com"
+            "meteo", "meteofrance" -> "https://meteofrance.com"
+            else -> null
+        }
+    }
+
     private fun settingsPage(raw: String): Pair<String, Intent>? {
         val q = raw.replace(Regex("^(?:les|le|la|l|mes|mon|ma)?(?:parametres|reglages|options)(?:de|du|des|d)?(?:la|le|l)?"), "")
             .ifEmpty { return "Paramètres" to Intent(Settings.ACTION_SETTINGS) }
