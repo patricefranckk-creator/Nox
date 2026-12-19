@@ -11,22 +11,28 @@ import android.graphics.drawable.GradientDrawable
 import android.os.Handler
 import android.os.Looper
 import android.provider.Settings
+import android.text.InputType
 import android.text.TextUtils
 import android.view.Gravity
+import android.view.KeyEvent
 import android.view.MotionEvent
 import android.view.View
 import android.view.ViewOutlineProvider
 import android.view.WindowManager
+import android.view.inputmethod.EditorInfo
+import android.view.inputmethod.InputMethodManager
+import android.widget.EditText
 import android.widget.FrameLayout
 import android.widget.ImageView
+import android.widget.LinearLayout
 import android.widget.TextView
 import kotlin.math.abs
 import kotlin.math.hypot
 
 /**
  * La bulle Nox : un petit neurone flottant par-dessus les autres applis quand Nox est en arrière-plan.
- * Touche : parler (ou interrompre, ou « j'ai fini ») · appui long : ouvrir Nox · glisser : déplacer,
- * elle se range contre le bord. Son anneau prend la couleur de l'état, et la réponse s'affiche à côté.
+ * Touche : parler (ou interrompre, ou « j'ai fini ») · appui long : petite fenêtre pour écrire une
+ * commande · glisser : déplacer, elle se range contre le bord. Son anneau prend la couleur de l'état, et la réponse s'affiche à côté.
  * Fenêtre d'accessibilité si le pilotage est activé (aucune autorisation de plus), sinon superposition.
  */
 object Bubble {
@@ -40,6 +46,7 @@ object Bubble {
     private var label: TextView? = null
     private var labelParams: WindowManager.LayoutParams? = null
     private var pulse: ObjectAnimator? = null
+    private var panel: View? = null
     private var lastY = -1
     private var onLeft = false
     private val hideLabel = Runnable { removeLabel() }
@@ -70,7 +77,7 @@ object Bubble {
         val frame = FrameLayout(c).apply {
             background = ringDrawable
             elevation = c.dp(8).toFloat()
-            contentDescription = "Nox : touche pour parler, appui long pour ouvrir"
+            contentDescription = "Nox : touche pour parler, appui long pour écrire"
         }
         val img = ImageView(c).apply {
             setImageResource(R.drawable.nox_visage)
@@ -108,6 +115,7 @@ object Bubble {
     fun hide() {
         main.removeCallbacks(hideLabel)
         removeLabel()
+        closePanel()
         pulse?.cancel(); pulse = null
         bubble?.let { v -> try { wm?.removeView(v) } catch (_: Throwable) {} }
         bubble = null; ring = null; bubbleParams = null; wm = null; host = null
@@ -166,6 +174,86 @@ object Bubble {
         label = null; labelParams = null
     }
 
+    /** Fenêtre texte à côté de la bulle : champ, ↗ (ouvrir Nox) et ➤ (envoyer). Toucher ailleurs la ferme. */
+    private fun openPanel(c: Context) {
+        val w = wm ?: return
+        val bp = bubbleParams ?: return
+        closePanel()
+        removeLabel()
+        val dm = c.resources.displayMetrics
+        val field = EditText(c).apply {
+            hint = "Écris à Nox…"
+            setHintTextColor(Ui.FAINT)
+            setTextColor(Ui.ANSWER)
+            textSize = 15f
+            maxLines = 3
+            inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_FLAG_CAP_SENTENCES or InputType.TYPE_TEXT_FLAG_MULTI_LINE
+            imeOptions = EditorInfo.IME_ACTION_SEND
+            setHorizontallyScrolling(false)
+            background = Ui.rounded(0xFF0A0F1C.toInt(), c.dp(12).toFloat(), Ui.STROKE, c.dp(1))
+            setPadding(c.dp(12), c.dp(8), c.dp(12), c.dp(8))
+        }
+        fun submit() {
+            val t = field.text.toString().trim()
+            if (t.isEmpty()) return
+            closePanel()
+            say("« $t »")
+            val ui = Nox.ui
+            if (ui != null && !ui.isFinishing) ui.askFromBubble(t)
+            else c.startActivity(Intent(c, MainActivity::class.java).putExtra(MainActivity.EXTRA_ASK, t)
+                .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_SINGLE_TOP))
+        }
+        field.setOnEditorActionListener { _, id, ev ->
+            if (id == EditorInfo.IME_ACTION_SEND || ev?.keyCode == KeyEvent.KEYCODE_ENTER) { submit(); true } else false
+        }
+        fun round(sym: String, bg: Int, fg: Int, desc: String, act: () -> Unit) = TextView(c).apply {
+            text = sym
+            textSize = 15f
+            gravity = Gravity.CENTER
+            setTextColor(fg)
+            contentDescription = desc
+            background = GradientDrawable().apply { shape = GradientDrawable.OVAL; setColor(bg) }
+            setOnClickListener { act() }
+        }
+        val btn = c.dp(36)
+        val open = round("↗", 0xFF1A2236.toInt(), Ui.FAINT, "Ouvrir Nox") { closePanel(); openNox(c) }
+        val go = round("➤", Ui.ACCENT, 0xFFFFFFFF.toInt(), "Envoyer") { submit() }
+        val row = LinearLayout(c).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            setPadding(c.dp(8), c.dp(8), c.dp(8), c.dp(8))
+            background = Ui.rounded(0xF20F1524.toInt(), c.dp(18).toFloat(), Ui.STROKE, c.dp(1))
+            elevation = c.dp(8).toFloat()
+            addView(field, LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f))
+            addView(open, LinearLayout.LayoutParams(btn, btn).apply { marginStart = c.dp(6) })
+            addView(go, LinearLayout.LayoutParams(btn, btn).apply { marginStart = c.dp(6) })
+            setOnTouchListener { _, e -> if (e.actionMasked == MotionEvent.ACTION_OUTSIDE) { closePanel(); true } else false }
+        }
+        val lp = WindowManager.LayoutParams((dm.widthPixels - bp.width - c.dp(30)).coerceAtMost(c.dp(420)),
+            WindowManager.LayoutParams.WRAP_CONTENT, bp.type,
+            WindowManager.LayoutParams.FLAG_NOT_TOUCH_MODAL or WindowManager.LayoutParams.FLAG_WATCH_OUTSIDE_TOUCH,
+            PixelFormat.TRANSLUCENT).apply {
+            gravity = Gravity.TOP or (if (onLeft) Gravity.START else Gravity.END)
+            x = bp.width + c.dp(12)
+            y = (bp.y + bp.height / 2 - c.dp(28)).coerceAtLeast(c.dp(24))
+            softInputMode = WindowManager.LayoutParams.SOFT_INPUT_STATE_ALWAYS_VISIBLE or WindowManager.LayoutParams.SOFT_INPUT_ADJUST_PAN
+        }
+        try { w.addView(row, lp) } catch (t: Throwable) { NoxLog.w("BULLE", "Fenêtre texte refusée", t); openNox(c); return }
+        panel = row
+        row.alpha = 0f; row.animate().alpha(1f).setDuration(160).start()
+        field.requestFocus()
+        main.postDelayed({
+            c.getSystemService(InputMethodManager::class.java)?.showSoftInput(field, InputMethodManager.SHOW_IMPLICIT)
+        }, 120)
+    }
+
+    private fun closePanel() {
+        val v = panel ?: return
+        panel = null
+        try { v.context.getSystemService(InputMethodManager::class.java)?.hideSoftInputFromWindow(v.windowToken, 0) } catch (_: Throwable) {}
+        try { wm?.removeView(v) } catch (_: Throwable) {}
+    }
+
     private fun openNox(c: Context) {
         hide()
         c.startActivity(Intent(c, MainActivity::class.java)
@@ -179,16 +267,17 @@ object Bubble {
             .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_SINGLE_TOP))
     }
 
-    /** Glisser pour déplacer (rangement contre le bord), toucher pour parler, appui long pour ouvrir. */
+    /** Glisser pour déplacer (rangement contre le bord), toucher pour parler, appui long pour écrire. */
     private class Drag(private val c: Context, private val p: WindowManager.LayoutParams, private val size: Int) : View.OnTouchListener {
         private var downX = 0f; private var downY = 0f; private var startX = 0; private var startY = 0
         private var moved = false; private var longDone = false
-        private val long = Runnable { longDone = true; bubble?.performHapticFeedback(android.view.HapticFeedbackConstants.LONG_PRESS); openNox(c) }
+        private val long = Runnable { longDone = true; bubble?.performHapticFeedback(android.view.HapticFeedbackConstants.LONG_PRESS); openPanel(c) }
 
         override fun onTouch(v: View, e: MotionEvent): Boolean {
             when (e.actionMasked) {
                 MotionEvent.ACTION_DOWN -> {
                     downX = e.rawX; downY = e.rawY; startX = p.x; startY = p.y; moved = false; longDone = false
+                    closePanel()
                     v.animate().scaleX(0.92f).scaleY(0.92f).setDuration(90).start()
                     main.postDelayed(long, 550)
                 }

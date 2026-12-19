@@ -1255,6 +1255,12 @@ class MainActivity : Activity(), VoiceIn.Listener, VoiceOut.Listener, AudioCaptu
 
     fun runText(t: String) = send(t)
 
+    /** Texte écrit dans la fenêtre de la bulle : même aiguillage qu'un message tapé dans Nox. */
+    fun askFromBubble(t: String) {
+        if (engine.busy || voiceOut.speaking) interrupt()
+        send(t)
+    }
+
     /** Copie de la conversation en cours (banc d'essai : on remet le modèle dans l'état d'avant). */
     fun history(): List<ChatMsg> = messages.toList()
 
@@ -1515,6 +1521,11 @@ class MainActivity : Activity(), VoiceIn.Listener, VoiceOut.Listener, AudioCaptu
             main.post { openVoicePage(listen = true) }
             return
         }
+        intent.getStringExtra(EXTRA_ASK)?.takeIf { it.isNotBlank() }?.let { t ->
+            intent.removeExtra(EXTRA_ASK)
+            main.post { askFromBubble(t) }
+            return
+        }
         if (intent.action == ACTION_IMPORT_FREEKIPEDIA) {
             val uri = intent.data
             intent.action = null
@@ -1561,6 +1572,7 @@ class MainActivity : Activity(), VoiceIn.Listener, VoiceOut.Listener, AudioCaptu
         /** Envoyé par Freekipedia (« Envoyer à Nox ») avec le fichier .db en données. */
         const val ACTION_IMPORT_FREEKIPEDIA = "com.application.nox.IMPORTER_FREEKIPEDIA"
         const val EXTRA_VOICE = "com.application.nox.VOICE"
+        const val EXTRA_ASK = "com.application.nox.ASK"
         const val NOTE_TITLE = "Note vocale"
         const val REQ_PERM = 13
         const val REQ_PERMS_CENTER = 15

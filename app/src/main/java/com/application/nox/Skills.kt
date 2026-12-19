@@ -2,6 +2,7 @@ package com.application.nox
 
 import android.Manifest
 import android.app.ActivityManager
+import android.app.NotificationManager
 import android.content.ClipData
 import android.content.ClipboardManager
 import android.content.Context
@@ -213,23 +214,18 @@ class Skills(private val ctx: Context, private val library: Library) {
             used("🧭 $dest"); "Itinéraire vers $dest ouvert."
         },
 
-        Skill("ouvrir", "Ouvrir", "Ouvre une appli ou un réglage (wifi, bluetooth, son…).",
+        Skill("ouvrir", "Ouvrir", "Ouvre une appli ou une page des réglages (wifi, accessibilité, notifications, stockage…).",
             obj("cible" to str(""))) { p ->
             val raw = p.optString("cible")
             val q = norm(raw)
-            val sys = when {
-                q.contains("wifi") -> Settings.Panel.ACTION_WIFI
-                q.contains("bluetooth") -> Settings.ACTION_BLUETOOTH_SETTINGS
-                q.contains("internet") || q.contains("donnees") -> Settings.Panel.ACTION_INTERNET_CONNECTIVITY
-                q == "son" || q.contains("volume") || q.contains("sonnerie") -> Settings.Panel.ACTION_VOLUME
-                q.contains("affichage") || q.contains("luminosite") || q.contains("ecran") -> Settings.ACTION_DISPLAY_SETTINGS
-                q.contains("batterie") -> Intent.ACTION_POWER_USAGE_SUMMARY
-                q.contains("localisation") || q.contains("gps") -> Settings.ACTION_LOCATION_SOURCE_SETTINGS
-                q.contains("photo") || q.contains("camera") -> MediaStore.INTENT_ACTION_STILL_IMAGE_CAMERA
-                q == "reglages" || q == "parametres" -> Settings.ACTION_SETTINGS
-                else -> null
+            val page = settingsPage(q)
+            if (page != null) {
+                val i = page.second
+                if (i.resolveActivity(ctx.packageManager) == null) i.action = Settings.ACTION_SETTINGS
+                start(i); used("⚙ ${page.first}")
+                return@Skill if (p.optBoolean("basculer")) "J'ai ouvert « ${page.first} » : touche l'interrupteur, Android interdit aux applis de le faire seules."
+                    else "${page.first} : c'est ouvert."
             }
-            if (sys != null) { start(Intent(sys)); used("⚙ $raw"); return@Skill "$raw ouvert." }
             val pm = ctx.packageManager
             val best = pm.queryIntentActivities(Intent(Intent.ACTION_MAIN).addCategory(Intent.CATEGORY_LAUNCHER), 0)
                 .map { it to norm(it.loadLabel(pm).toString()) }
@@ -240,12 +236,15 @@ class Skills(private val ctx: Context, private val library: Library) {
             used("📲 $label"); "$label ouverte."
         },
 
-        Skill("telephone", "Téléphone", "Lampe, volume, état du téléphone.",
-            obj("action" to enum("lampe_allumer", "lampe_eteindre", "volume", "etat"), "valeur" to int("0-100"),
-                required = listOf("action"))) { p ->
-            when (p.optString("action")) {
+        Skill("telephone", "Téléphone", "Lampe, volume, sonnerie, ne pas déranger, luminosité, rotation, boutons système, état.",
+            obj("action" to enum("lampe_allumer", "lampe_eteindre", "volume", "volume_plus", "volume_moins", "silencieux", "vibreur",
+                "sonnerie", "ne_pas_deranger_on", "ne_pas_deranger_off", "luminosite", "rotation_on", "rotation_off", "retour", "accueil",
+                "recents", "notifications", "reglages_rapides", "verrouiller", "capture", "ecran_partage", "alimentation", "etat"),
+                "valeur" to int("0-100"), required = listOf("action"))) { p ->
+            val am = ctx.getSystemService(AudioManager::class.java)
+            when (val a = p.optString("action")) {
                 "lampe_allumer", "lampe_eteindre" -> {
-                    val on = p.optString("action") == "lampe_allumer"
+                    val on = a == "lampe_allumer"
                     val cm = ctx.getSystemService(CameraManager::class.java)
                     val id = cm.cameraIdList.firstOrNull { cm.getCameraCharacteristics(it).get(CameraCharacteristics.FLASH_INFO_AVAILABLE) == true }
                         ?: return@Skill "Pas de flash sur ce téléphone."
@@ -253,10 +252,69 @@ class Skills(private val ctx: Context, private val library: Library) {
                     used(if (on) "🔦 allumée" else "🔦 éteinte"); if (on) "Lampe allumée." else "Lampe éteinte."
                 }
                 "volume" -> {
-                    val am = ctx.getSystemService(AudioManager::class.java)
                     val pc = p.optInt("valeur", 50).coerceIn(0, 100)
                     am.setStreamVolume(AudioManager.STREAM_MUSIC, (am.getStreamMaxVolume(AudioManager.STREAM_MUSIC) * pc + 50) / 100, 0)
                     used("🔊 $pc %"); "Volume à $pc %."
+                }
+                "volume_plus", "volume_moins" -> {
+                    val max = am.getStreamMaxVolume(AudioManager.STREAM_MUSIC)
+                    val step = (max / 5).coerceAtLeast(1) * if (a == "volume_plus") 1 else -1
+                    val v = (am.getStreamVolume(AudioManager.STREAM_MUSIC) + step).coerceIn(0, max)
+                    am.setStreamVolume(AudioManager.STREAM_MUSIC, v, AudioManager.FLAG_SHOW_UI)
+                    val pc = v * 100 / max
+                    used("🔊 $pc %"); "Volume à $pc %."
+                }
+                "silencieux", "vibreur", "sonnerie" -> {
+                    val nm = ctx.getSystemService(NotificationManager::class.java)
+                    if (a == "silencieux" && !nm.isNotificationPolicyAccessGranted) {
+                        start(Intent(Settings.ACTION_NOTIFICATION_POLICY_ACCESS_SETTINGS))
+                        used("🔕 autorisation à donner")
+                        return@Skill "Pour passer en silencieux, Android demande d'autoriser Nox dans « Ne pas déranger » : je t'ai ouvert la page, active Nox puis redemande-moi."
+                    }
+                    am.ringerMode = when (a) {
+                        "silencieux" -> AudioManager.RINGER_MODE_SILENT
+                        "vibreur" -> AudioManager.RINGER_MODE_VIBRATE
+                        else -> AudioManager.RINGER_MODE_NORMAL
+                    }
+                    when (a) { "silencieux" -> { used("🔕 silencieux"); "Mode silencieux." }; "vibreur" -> { used("📳 vibreur"); "Mode vibreur." }; else -> { used("🔔 sonnerie"); "Sonnerie remise." } }
+                }
+                "ne_pas_deranger_on", "ne_pas_deranger_off" -> {
+                    val nm = ctx.getSystemService(NotificationManager::class.java)
+                    if (!nm.isNotificationPolicyAccessGranted) {
+                        start(Intent(Settings.ACTION_NOTIFICATION_POLICY_ACCESS_SETTINGS))
+                        used("🌙 autorisation à donner")
+                        return@Skill "Android demande d'autoriser Nox dans « Ne pas déranger » : je t'ai ouvert la page, active Nox puis redemande-moi."
+                    }
+                    val on = a == "ne_pas_deranger_on"
+                    nm.setInterruptionFilter(if (on) NotificationManager.INTERRUPTION_FILTER_PRIORITY else NotificationManager.INTERRUPTION_FILTER_ALL)
+                    used(if (on) "🌙 ne pas déranger" else "🌙 désactivé"); if (on) "Ne pas déranger activé." else "Ne pas déranger désactivé."
+                }
+                "luminosite", "rotation_on", "rotation_off" -> {
+                    if (!Settings.System.canWrite(ctx)) {
+                        start(Intent(Settings.ACTION_MANAGE_WRITE_SETTINGS, Uri.parse("package:" + ctx.packageName)))
+                        used("⚙ autorisation à donner")
+                        return@Skill "Android demande d'autoriser Nox à modifier les paramètres système : je t'ai ouvert la page, active l'option puis redemande-moi."
+                    }
+                    val cr = ctx.contentResolver
+                    if (a == "luminosite") {
+                        val pc = p.optInt("valeur", 50).coerceIn(0, 100)
+                        Settings.System.putInt(cr, Settings.System.SCREEN_BRIGHTNESS_MODE, Settings.System.SCREEN_BRIGHTNESS_MODE_MANUAL)
+                        Settings.System.putInt(cr, Settings.System.SCREEN_BRIGHTNESS, (pc * 255 / 100).coerceIn(1, 255))
+                        used("☀ $pc %"); "Luminosité à $pc %."
+                    } else {
+                        val on = a == "rotation_on"
+                        Settings.System.putInt(cr, Settings.System.ACCELEROMETER_ROTATION, if (on) 1 else 0)
+                        used(if (on) "🔄 rotation auto" else "🔒 rotation bloquée"); if (on) "Rotation automatique activée." else "Rotation bloquée."
+                    }
+                }
+                "retour", "accueil", "recents", "notifications", "reglages_rapides", "verrouiller", "capture", "ecran_partage", "alimentation" -> {
+                    val acc = NoxAccess.instance
+                    if (acc == null) {
+                        start(Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS))
+                        used("🖐 accès écran à activer")
+                        return@Skill "Pour les boutons du téléphone, il faut activer « Nox » dans l'accessibilité : je t'ai ouvert la page."
+                    }
+                    used("🖐 ${a.replace('_', ' ')}"); acc.global(a, read = false)
                 }
                 else -> {
                     val bat = ctx.registerReceiver(null, IntentFilter(Intent.ACTION_BATTERY_CHANGED))
@@ -501,6 +559,63 @@ class Skills(private val ctx: Context, private val library: Library) {
     private fun loadNotes(): JSONObject = try {
         if (notesFile.exists()) JSONObject(notesFile.readText()) else JSONObject()
     } catch (_: Exception) { JSONObject() }
+
+    /**
+     * Pages des réglages et applis de base : « accessibilité », « paramètres des notifications », « mode avion »,
+     * « galerie »… [q] est normalisé (minuscules, sans accents ni espaces). Null si ce n'est pas une page connue.
+     */
+    private fun settingsPage(raw: String): Pair<String, Intent>? {
+        val q = raw.replace(Regex("^(?:les|le|la|l|mes|mon|ma)?(?:parametres|reglages|options)(?:de|du|des|d)?(?:la|le|l)?"), "")
+            .ifEmpty { return "Paramètres" to Intent(Settings.ACTION_SETTINGS) }
+        fun s(label: String, action: String) = label to Intent(action)
+        fun app(label: String, category: String) = label to Intent.makeMainSelectorActivity(Intent.ACTION_MAIN, category)
+        return when {
+            q.contains("accessibilit") -> s("Accessibilité", Settings.ACTION_ACCESSIBILITY_SETTINGS)
+            q.contains("nepasderanger") || q.contains("concentration") -> s("Ne pas déranger", "android.settings.ZEN_MODE_SETTINGS")
+            q.contains("notification") -> s("Notifications", "android.settings.NOTIFICATION_SETTINGS")
+            q.contains("wifi") -> s("Wi-Fi", Settings.Panel.ACTION_WIFI)
+            q.contains("bluetooth") -> s("Bluetooth", Settings.ACTION_BLUETOOTH_SETTINGS)
+            q.contains("modeavion") || q.contains("avion") -> s("Mode avion", Settings.ACTION_AIRPLANE_MODE_SETTINGS)
+            q.contains("pointdacces") || q.contains("partagedeconnexion") || q.contains("hotspot") -> s("Partage de connexion", Settings.ACTION_WIRELESS_SETTINGS)
+            q.contains("nfc") -> s("NFC", Settings.ACTION_NFC_SETTINGS)
+            q.contains("vpn") -> s("VPN", Settings.ACTION_VPN_SETTINGS)
+            q.contains("donneesmobiles") || q.contains("reseaumobile") || q.contains("itinerance") || q.contains("4g") || q.contains("5g") ->
+                s("Réseau mobile", Settings.ACTION_DATA_ROAMING_SETTINGS)
+            q.contains("internet") || q.contains("donnees") || q.contains("connexion") -> s("Internet", Settings.Panel.ACTION_INTERNET_CONNECTIVITY)
+            q.contains("cast") || q.contains("diffusion") || q.contains("projection") -> s("Diffusion d'écran", Settings.ACTION_CAST_SETTINGS)
+            q == "son" || q.contains("volume") || q.contains("sonnerie") -> s("Volume", Settings.Panel.ACTION_VOLUME)
+            q.contains("son") && q.length <= 8 -> s("Son", Settings.ACTION_SOUND_SETTINGS)
+            q.contains("fonddecran") || q.contains("wallpaper") -> s("Fond d'écran", Intent.ACTION_SET_WALLPAPER)
+            q.contains("affichage") || q.contains("luminosite") || q.contains("ecran") && !q.contains("verrouill") -> s("Affichage", Settings.ACTION_DISPLAY_SETTINGS)
+            q.contains("economie") || q.contains("economiseur") -> s("Économiseur de batterie", Settings.ACTION_BATTERY_SAVER_SETTINGS)
+            q.contains("batterie") -> s("Batterie", Intent.ACTION_POWER_USAGE_SUMMARY)
+            q.contains("stockage") || q.contains("memoire") -> s("Stockage", Settings.ACTION_INTERNAL_STORAGE_SETTINGS)
+            q.contains("pardefaut") -> s("Applis par défaut", Settings.ACTION_MANAGE_DEFAULT_APPS_SETTINGS)
+            q == "applis" || q == "applications" || q == "apps" || q.contains("gestiondesapp") -> s("Applications", Settings.ACTION_APPLICATION_SETTINGS)
+            q.contains("securite") || q.contains("verrouill") || q.contains("empreinte") || q.contains("motdepasse") || q.contains("codepin") ->
+                s("Sécurité", Settings.ACTION_SECURITY_SETTINGS)
+            q.contains("confidentialite") || q.contains("autorisation") || q.contains("permission") -> s("Confidentialité", Settings.ACTION_PRIVACY_SETTINGS)
+            q.contains("localisation") || q.contains("gps") || q.contains("position") -> s("Localisation", Settings.ACTION_LOCATION_SOURCE_SETTINGS)
+            q.contains("compte") || q.contains("synchro") -> s("Comptes", Settings.ACTION_SYNC_SETTINGS)
+            q.contains("date") || q == "heure" || q.contains("fuseau") -> s("Date et heure", Settings.ACTION_DATE_SETTINGS)
+            q.contains("langue") -> s("Langue", Settings.ACTION_LOCALE_SETTINGS)
+            q.contains("clavier") || q.contains("saisie") -> s("Clavier", Settings.ACTION_INPUT_METHOD_SETTINGS)
+            q.contains("developpeur") -> s("Options pour les développeurs", Settings.ACTION_APPLICATION_DEVELOPMENT_SETTINGS)
+            q.contains("apropos") || q.contains("miseajour") || q.contains("version") || q.contains("infosdutelephone") -> s("À propos du téléphone", Settings.ACTION_DEVICE_INFO_SETTINGS)
+            q.contains("utilisateur") -> s("Utilisateurs", "android.settings.USER_SETTINGS")
+            q.contains("appareilphoto") || q.contains("camera") || q == "photo" -> s("Appareil photo", MediaStore.INTENT_ACTION_STILL_IMAGE_CAMERA)
+            q.contains("galerie") || q == "photos" || q.contains("album") -> app("Galerie", Intent.CATEGORY_APP_GALLERY)
+            q.contains("contact") || q.contains("repertoire") -> app("Contacts", Intent.CATEGORY_APP_CONTACTS)
+            q.contains("calendrier") || q.contains("agenda") -> app("Agenda", Intent.CATEGORY_APP_CALENDAR)
+            q.contains("calculatrice") || q.contains("calculette") -> app("Calculatrice", Intent.CATEGORY_APP_CALCULATOR)
+            q.contains("navigateur") -> app("Navigateur", Intent.CATEGORY_APP_BROWSER)
+            q == "plan" || q == "plans" || q == "carte" || q == "cartes" -> app("Plans", Intent.CATEGORY_APP_MAPS)
+            q.contains("playstore") || q == "store" || q.contains("boutique") -> app("Play Store", Intent.CATEGORY_APP_MARKET)
+            q.contains("horloge") || q.contains("reveil") || q.contains("alarmes") -> s("Horloge", AlarmClock.ACTION_SHOW_ALARMS)
+            q.contains("clavierdappel") || q == "telephone" || q.contains("composeur") -> s("Téléphone", Intent.ACTION_DIAL)
+            else -> null
+        }
+    }
 
     private fun norm(s: String) = Text.fold(s).replace(Regex("[^a-z0-9]"), "")
 

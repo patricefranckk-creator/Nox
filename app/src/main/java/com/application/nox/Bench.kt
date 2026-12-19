@@ -256,6 +256,12 @@ class Bench(private val a: MainActivity) {
         cmd("Rappelle-moi dans 30 minutes de sortir le chien", "rappel")
         cmd("Ouvre YouTube", "ouvrir")
         cmd("Combien font 15 fois 4", "calculer")
+        cmd("Monte le son", "telephone")
+        cmd("Mets le téléphone en silencieux", "telephone")
+        cmd("Fais une capture d'écran", "telephone")
+        cmd("Mets la luminosité à 30 %", "telephone")
+        cmd("Active le wifi", "ouvrir")
+        cmd("Ouvre les paramètres d'accessibilité", "ouvrir")
         val chain = Commands.matchAll("Mets le volume à 30 et allume la lampe")?.size ?: 0
         out += "enchaînement « volume puis lampe » → $chain commande(s) (attendu 2)" to (chain == 2)
         val none = Commands.match("Ouvre WhatsApp et écris à Paul")

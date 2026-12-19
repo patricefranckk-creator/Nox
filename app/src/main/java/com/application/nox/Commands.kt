@@ -3,8 +3,9 @@ package com.application.nox
 import org.json.JSONObject
 
 /**
- * Commandes courantes reconnues sans le modèle : minuteur, alarme, rappel, lampe, volume, état du
- * téléphone, ouvrir une appli, listes, calcul, musique. Exécution immédiate et fiable par les mêmes
+ * Commandes courantes reconnues sans le modèle : minuteur, alarme, rappel, lampe, volume, sonnerie,
+ * ne pas déranger, luminosité, rotation, boutons système (retour, accueil, capture…), état du téléphone,
+ * ouvrir une appli ou une page des réglages, listes, calcul, musique. Exécution immédiate et fiable par les mêmes
  * outils que Gemma ; tout ce qui est ambigu ou en plusieurs étapes (« ouvre WhatsApp et écris à… »)
  * reste pour le modèle.
  */
@@ -104,8 +105,10 @@ object Commands {
         timer(f)?.let { return it }
         alarm(f)?.let { return it }
         reminder(f, ::keep)?.let { return it }
+        buttons(f)?.let { return it }
         lamp(f)?.let { return it }
         volume(f)?.let { return it }
+        settingsToggle(f)?.let { return it }
         battery(f)?.let { return it }
         lists(f, ::keep)?.let { return it }
         calc(f)?.let { return it }
@@ -154,6 +157,60 @@ object Commands {
             args.put("heure", hour).put("minute", min)
         }
         return Call("rappel", args, "rappel")
+    }
+
+    private fun tel(action: String, value: Int? = null): Call =
+        Call("telephone", JSONObject().put("action", action).also { if (value != null) it.put("valeur", value) }, action.replace('_', ' '))
+
+    /** Boutons et gestes du système (accessibilité), modes du téléphone. */
+    private fun buttons(f: String): Call? {
+        val a = when {
+            Regex("^(?:fais |appuie sur )?(?:le bouton )?retour(?: en arriere)?$|^reviens en arriere$|^page precedente$").matches(f) -> "retour"
+            Regex("^(?:va |retourne |reviens |ramene-moi )?(?:a |sur |vers )?(?:l'ecran d'|l')?accueil$|^ecran d'accueil$").matches(f) -> "accueil"
+            Regex("\\b(?:applis|applications|apps) recentes\\b|\\bmultitache\\b").containsMatchIn(f) -> "recents"
+            Regex("^(?:ouvre|affiche|montre|descends|baisse|deroule)(?:-moi)? (?:le volet des |le volet de |les )notifications$|^volet des notifications$").matches(f) -> "notifications"
+            Regex("\\b(?:reglages|parametres) rapides\\b").containsMatchIn(f) -> "reglages_rapides"
+            Regex("\\bcapture d'ecran\\b|\\bscreenshot\\b|^(?:fais|prends) une capture$").containsMatchIn(f) -> "capture"
+            Regex("^(?:verrouille|bloque) (?:l'ecran|le telephone|le portable)$|^mets (?:le telephone |l'ecran )?en veille$").matches(f) -> "verrouiller"
+            Regex("\\becran (?:partage|scinde|divise)\\b").containsMatchIn(f) -> "ecran_partage"
+            Regex("\\bmenu (?:d')?alimentation\\b|^(?:eteins|eteindre|redemarre|redemarrer) (?:le telephone|le portable|le smartphone)$").containsMatchIn(f) -> "alimentation"
+            Regex("^(?:monte|augmente|hausse) (?:le |un peu le )?(?:son|volume)(?: un peu)?$|^(?:parle )?plus fort$").matches(f) -> "volume_plus"
+            Regex("^(?:baisse|diminue) (?:le |un peu le )?(?:son|volume)(?: un peu)?$|^(?:parle )?moins fort$").matches(f) -> "volume_moins"
+            Regex("^(?:mets |passe )?(?:le telephone |le portable )?(?:en mode |en |mode )silencieux$").matches(f) -> "silencieux"
+            Regex("^(?:mets |passe )?(?:le telephone |le portable )?(?:en mode |en |mode )vibreur$").matches(f) -> "vibreur"
+            Regex("^(?:remets|reactive|active) la sonnerie$|^mode (?:normal|sonnerie)$|^(?:enleve|desactive|coupe|retire) (?:le )?(?:mode )?(?:silencieux|vibreur)$").matches(f) -> "sonnerie"
+            Regex("^(?:(?:active|mets|allume|lance) (?:le )?(?:mode )?)?ne pas deranger$").matches(f) -> "ne_pas_deranger_on"
+            Regex("^(?:desactive|enleve|coupe|arrete|eteins|retire) (?:le )?(?:mode )?ne pas deranger$").matches(f) -> "ne_pas_deranger_off"
+            Regex("^(?:active|autorise|debloque|allume|remets) la rotation(?: automatique| auto)?(?: de l'ecran)?$|^rotation auto(?:matique)?$").matches(f) -> "rotation_on"
+            Regex("^(?:desactive|bloque|verrouille|coupe|arrete) la rotation(?: automatique| auto)?(?: de l'ecran)?$").matches(f) -> "rotation_off"
+            else -> null
+        }
+        if (a != null) return tel(a)
+        if (Regex("\\bluminosite\\b").containsMatchIn(f) && Regex("^(?:mets|met|regle|monte|augmente|baisse|diminue|passe)?\\s*(?:la )?luminosite\\b").containsMatchIn(f)) {
+            val v = when {
+                Regex("\\b(?:au max|au maximum|a fond|a 100)\\b").containsMatchIn(f) -> 100
+                Regex("\\b(?:au minimum|au plus bas|au mini)\\b").containsMatchIn(f) -> 5
+                else -> Regex("\\bluminosite\\b\\D{0,12}(\\d{1,3})").find(f)?.groupValues?.get(1)?.toIntOrNull()
+                    ?: when {
+                        Regex("^(?:monte|augmente)").containsMatchIn(f) -> 80
+                        Regex("^(?:baisse|diminue)").containsMatchIn(f) -> 25
+                        else -> null
+                    }
+            } ?: return null
+            return tel("luminosite", v.coerceIn(0, 100))
+        }
+        return null
+    }
+
+    /**
+     * « Active le wifi », « coupe le bluetooth », « mets le mode avion » : Android ne laisse plus une appli
+     * basculer ces interrupteurs ; Nox ouvre le bon réglage et le dit.
+     */
+    private fun settingsToggle(f: String): Call? {
+        val m = Regex("^(?:active|activer|desactive|desactiver|allume|allumer|eteins|eteindre|coupe|couper|mets|enleve|lance|arrete)\\s+(?:le |la |les |l')?" +
+            "(wi-?fi|bluetooth|donnees mobiles|donnees|4g|5g|mode avion|nfc|localisation|gps|point d'acces|partage de connexion|hotspot|" +
+            "economie d'energie|economiseur de batterie|economie de batterie)$").find(f) ?: return null
+        return Call("ouvrir", JSONObject().put("cible", m.groupValues[1]).put("basculer", true), "réglage")
     }
 
     private fun lamp(f: String): Call? {

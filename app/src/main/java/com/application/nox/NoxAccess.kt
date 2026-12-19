@@ -157,7 +157,8 @@ class NoxAccess : AccessibilityService() {
         return null
     }
 
-    fun global(what: String): String {
+    /** Bouton système. [read] : renvoie aussi le nouvel écran (pour que Gemma enchaîne), inutile pour une commande directe. */
+    fun global(what: String, read: Boolean = true): String {
         val (action, label) = when (what) {
             "retour" -> GLOBAL_ACTION_BACK to "Retour."
             "accueil" -> GLOBAL_ACTION_HOME to "Écran d'accueil."
@@ -166,9 +167,11 @@ class NoxAccess : AccessibilityService() {
             "reglages_rapides" -> GLOBAL_ACTION_QUICK_SETTINGS to "Réglages rapides ouverts."
             "verrouiller" -> GLOBAL_ACTION_LOCK_SCREEN to "Écran verrouillé."
             "capture" -> GLOBAL_ACTION_TAKE_SCREENSHOT to "Capture d'écran faite."
+            "ecran_partage" -> GLOBAL_ACTION_TOGGLE_SPLIT_SCREEN to "Écran partagé."
+            "alimentation" -> GLOBAL_ACTION_POWER_DIALOG to "Menu d'alimentation ouvert."
             else -> return "Action inconnue : $what"
         }
-        return if (performGlobalAction(action)) settle(label, read = what !in setOf("verrouiller", "capture")) else "Android a refusé : $label"
+        return if (performGlobalAction(action)) settle(label, read = read && what !in setOf("verrouiller", "capture", "alimentation")) else "Android a refusé : $label"
     }
 
     /** Laisse l'interface se poser, puis renvoie le nouvel écran pour que Gemma enchaîne. */
