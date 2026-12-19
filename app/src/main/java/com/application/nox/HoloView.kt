@@ -274,6 +274,7 @@ class HoloView(ctx: Context) : FrameLayout(ctx) {
                     if (speed != 1f) setSpeed(speed)
                     mp.start()
                 }
+                p.setOnVideoSizeChangedListener { _, w, h -> cropCenter(view, w, h) }
                 p.setOnInfoListener { _, what, _ -> if (what == MediaPlayer.MEDIA_INFO_VIDEO_RENDERING_START) firstFrame(); false }
                 p.setOnCompletionListener { ended() }
                 p.setOnErrorListener { _, what, extra ->
@@ -315,6 +316,20 @@ class HoloView(ctx: Context) : FrameLayout(ctx) {
     }
 
     companion object {
+        /** Vidéo pas carrée (16:9 de Flow, 9:16…) : on garde le carré du centre, sans déformation. */
+        fun cropCenter(v: TextureView, w: Int, h: Int) {
+            if (w <= 0 || h <= 0) return
+            val apply = {
+                val vw = v.width.toFloat(); val vh = v.height.toFloat()
+                if (vw > 0f && vh > 0f) {
+                    val video = w.toFloat() / h; val box = vw / vh
+                    val sx = if (video > box) video / box else 1f
+                    val sy = if (video < box) box / video else 1f
+                    v.setTransform(android.graphics.Matrix().apply { setScale(sx, sy, vw / 2f, vh / 2f) })
+                }
+            }
+            if (v.width > 0) apply() else v.post { apply() }
+        }
         /**
          * Lecteur en attente : presque invisible mais jamais à 0, sinon Android ne le dessine pas et sa
          * surface vidéo n'est jamais créée (la vidéo suivante ne pourrait pas démarrer).

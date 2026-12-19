@@ -46,6 +46,7 @@ class SplashVideo(ctx: Context) {
             p.setSurface(s)
             p.isLooping = false
             p.setVolume(0f, 0f)
+            p.setOnVideoSizeChangedListener { _, w, h -> HoloView.cropCenter(view, w, h) }
             p.setOnPreparedListener { it.start() }
             p.setOnErrorListener { _, what, extra -> NoxLog.w("SPLASH", "Vidéo d'allumage illisible ($what/$extra)"); true }
             p.prepareAsync()
