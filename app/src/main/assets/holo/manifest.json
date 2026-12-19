@@ -2,9 +2,9 @@
   "version": 1,
   "mode": "hologram",
   "video": {
-    "width": 1248,
-    "height": 1248,
-    "fps": 30,
+    "width": 720,
+    "height": 720,
+    "fps": 24,
     "codec": "h264",
     "audio": false
   },
@@ -15,22 +15,22 @@
   "states": {
     "startup": {
       "file": "nox_startup.mp4",
-      "duration_s": 3,
+      "duration_s": 9,
       "loop": false
     },
     "listening": {
       "file": "nox_listening.mp4",
-      "duration_s": 60,
+      "duration_s": 9,
       "loop": true
     },
     "thinking": {
       "file": "nox_thinking.mp4",
-      "duration_s": 60,
+      "duration_s": 8.5,
       "loop": true
     },
     "speaking": {
       "file": "nox_speaking.mp4",
-      "duration_s": 120,
+      "duration_s": 8.5,
       "loop": true
     }
   },
