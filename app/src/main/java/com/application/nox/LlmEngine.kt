@@ -818,14 +818,14 @@ class LlmEngine(
      */
     private fun tuneThreads(file: File, onStatus: (String) -> Unit) {
         val saved = prefs.ggufThreads(file.name).split(',').mapNotNull { it.toIntOrNull() }
-        if (saved.size == 2) {
+        if (saved.size == 2 && saved.all { it <= fastCores() }) {
             val pinned = GgufNative.nativeSetThreads(saved[0], saved[1])
             NoxLog.i("MOTEUR", "GGUF : ${saved[0]} fils pour écrire, ${saved[1]} pour lire (réglage mémorisé) · ${pinLabel(pinned)}")
             return
         }
-        val cpus = Runtime.getRuntime().availableProcessors()
-        val tries = (listOf(2, 3, 4, 6, 8) + fastCores()).filter { it <= cpus }.distinct().sorted()
-        post { onStatus("Réglage des cœurs pour ce modèle (une seule fois, environ 20 s)…") }
+        // au-delà des cœurs rapides, les fils débordent sur les cœurs lents et tout s'effondre (1,7 jeton/s mesuré)
+        val tries = (2..fastCores()).toList()
+        post { onStatus("Réglage des cœurs pour ce modèle (une seule fois, environ 15 s)…") }
         val clock = NoxLog.chrono()
         GgufNative.nativeBench(fastCores())  // échauffement : le premier passage charge le modèle en mémoire
         var bestGen = 0 to 0f
@@ -836,6 +836,7 @@ class LlmEngine(
             lines += String.format(Locale.FRANCE, "%d fils : lecture %.1f, écriture %.1f jetons/s", n, r[0], r[1])
             if (r[1] > bestGen.second) bestGen = n to r[1]
             if (r[0] > bestRead.second) bestRead = n to r[0]
+            if (r[0] < bestRead.second * 0.6f) break
         }
         if (bestGen.first == 0 || bestRead.first == 0) {
             NoxLog.w("MOTEUR", "GGUF : réglage des cœurs impossible, ${fastCores()} fils gardés")

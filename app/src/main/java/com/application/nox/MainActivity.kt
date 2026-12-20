@@ -57,6 +57,7 @@ class MainActivity : Activity(), VoiceIn.Listener, VoiceOut.Listener, AudioCaptu
     private var cameraUri: Uri? = null
     private var embedTried = false
     private var listenWhenReady = false
+    private var pendingTurn: (() -> Unit)? = null
 
     /** Une écoute est en cours (reconnaissance Android OU oreille native Gemma). */
     private val listeningNow get() = voiceIn?.active == true || capture?.active == true
@@ -611,6 +612,7 @@ class MainActivity : Activity(), VoiceIn.Listener, VoiceOut.Listener, AudioCaptu
 
     private fun onLoaded(ok: Boolean, msg: String) {
         if (ok) onReady() else {
+            if (!reloadAfterLoad) pendingTurn = null
             setMode(NeuronView.State.OFF, "modèle non chargé")
             toast(msg)
         }
@@ -620,8 +622,10 @@ class MainActivity : Activity(), VoiceIn.Listener, VoiceOut.Listener, AudioCaptu
     private fun onReady() {
         setMode(NeuronView.State.IDLE, idleHint())
         if (!NoxService.running) NoxService.start(Nox.app, "${engine.modelLabel} · ${engine.backendLabel}")
-        if (listenWhenReady) { listenWhenReady = false; startListening() }
         refreshAction()
+        if (reloadAfterLoad) return
+        pendingTurn?.let { turn -> pendingTurn = null; NoxLog.i("TOUR", "Message en attente envoyé"); turn(); return }
+        if (listenWhenReady) { listenWhenReady = false; startListening() }
     }
 
     // ================================================================ dialogue
@@ -713,9 +717,15 @@ class MainActivity : Activity(), VoiceIn.Listener, VoiceOut.Listener, AudioCaptu
     /** Un tour de parole complet : tour utilisateur → réflexion → réponse en flux (+ voix). */
     private fun runTurn(text: String?, wav: List<ByteArray>?, ms: Long, image: ByteArray? = null) {
         if (!engine.ready) {
-            val m = if (Nox.loading) "Nox se réveille, un instant…" else "Aucun modèle chargé"
-            NoxLog.w("TOUR", "Tour ignoré : $m")
-            voicePage.notice("⚠ $m"); toast(m); return
+            if (Nox.loading) {
+                // gardé et envoyé dès le réveil : le dernier message remplace un précédent encore en attente
+                pendingTurn = { runTurn(text, wav, ms, image) }
+                NoxLog.i("TOUR", "Message gardé : envoyé dès que Nox est prêt")
+                voicePage.notice("Je me réveille · je réponds dès que je suis prêt")
+                return
+            }
+            NoxLog.w("TOUR", "Tour ignoré : aucun modèle chargé")
+            voicePage.notice("⚠ Aucun modèle chargé"); toast("Aucun modèle chargé"); return
         }
         if (engine.busy || routing) {
             NoxLog.w("TOUR", "Tour ignoré : moteur occupé (busy=${engine.busy}, routing=$routing, voix=${wav != null})")
