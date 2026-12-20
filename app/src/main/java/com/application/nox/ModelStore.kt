@@ -25,8 +25,6 @@ class ModelStore(private val ctx: Context) {
         val url: String,
         val sizeBytes: Long,
         val pitch: String,
-        /** Le GPU est déconseillé (crashs ou plus lent que le CPU sur les téléphones 8 Go). */
-        val cpuOnly: Boolean = false,
         /** Taille de contexte maximale compilée dans le fichier. */
         val maxCtx: Int = 8192,
         /** Taille minimale pour considérer le fichier complet. */
@@ -49,7 +47,7 @@ class ModelStore(private val ctx: Context) {
             "gemma-4-E2B-it.litertlm",
             "https://huggingface.co/litert-community/gemma-4-E2B-it-litert-lm/resolve/0cf3bf1bda4b23e529296ca85ea8ba97807e027c/gemma-4-E2B-it.litertlm",
             2_588_147_712L,
-            "Le meilleur équilibre pour ton Snapdragon 6 Gen 4 et 8 Go : rapide sur GPU, turbo MTP, très bon français.",
+            "Le meilleur équilibre pour ton Snapdragon 6 Gen 4 et 8 Go : rapide, très bon français, outils et vue.",
             latestUrl = "https://huggingface.co/litert-community/gemma-4-E2B-it-litert-lm/resolve/main/gemma-4-E2B-it.litertlm",
         ),
         Spec(
@@ -94,7 +92,6 @@ class ModelStore(private val ctx: Context) {
             "https://huggingface.co/bartowski/mlabonne_Qwen3-4B-abliterated-GGUF/resolve/main/mlabonne_Qwen3-4B-abliterated-Q4_0.gguf",
             2_375_772_704L,
             "Sans censure, bon français, plus lent que Gemma (CPU).",
-            cpuOnly = true,
             alsoFiles = listOf("mlabonne_Qwen3-4B-abliterated-Q4_K_M.gguf"),
         ),
         Spec(
@@ -103,7 +100,6 @@ class ModelStore(private val ctx: Context) {
             "https://huggingface.co/bartowski/mlabonne_Qwen3-1.7B-abliterated-GGUF/resolve/main/mlabonne_Qwen3-1.7B-abliterated-Q4_0.gguf",
             1_056_782_272L,
             "Sans censure, léger et rapide, réponses plus simples.",
-            cpuOnly = true,
             alsoFiles = listOf("mlabonne_Qwen3-1.7B-abliterated-Q4_K_M.gguf"),
         ),
         Spec(
@@ -112,7 +108,6 @@ class ModelStore(private val ctx: Context) {
             "https://huggingface.co/mradermacher/Josiefied-Qwen3-4B-abliterated-v2-i1-GGUF/resolve/main/Josiefied-Qwen3-4B-abliterated-v2.i1-Q4_0.gguf",
             2_375_773_664L,
             "Réentraîné pour obéir sans moraliser, puis débridé.",
-            cpuOnly = true,
             alsoFiles = listOf("Josiefied-Qwen3-4B-abliterated-v2.Q4_K_M.gguf"),
         ),
         Spec(
@@ -121,7 +116,6 @@ class ModelStore(private val ctx: Context) {
             "https://huggingface.co/bartowski/Dolphin3.0-Llama3.2-3B-GGUF/resolve/main/Dolphin3.0-Llama3.2-3B-Q4_0.gguf",
             1_921_913_984L,
             "Entraîné sans refus ni sermons. Léger, français moyen.",
-            cpuOnly = true,
             alsoFiles = listOf("Dolphin3.0-Llama3.2-3B-Q4_K_M.gguf"),
         ),
         Spec(
@@ -130,7 +124,6 @@ class ModelStore(private val ctx: Context) {
             "https://huggingface.co/bartowski/mlabonne_gemma-3-4b-it-abliterated-GGUF/resolve/main/mlabonne_gemma-3-4b-it-abliterated-Q4_0.gguf",
             2_370_065_824L,
             "Sans censure, le meilleur français des GGUF proposés.",
-            cpuOnly = true,
             alsoFiles = listOf("mlabonne_gemma-3-4b-it-abliterated-Q4_K_M.gguf"),
         ),
     )

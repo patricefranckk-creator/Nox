@@ -122,8 +122,7 @@ class ModelsDialog(private val a: MainActivity) {
     private fun card(s: ModelStore.Spec): View {
         val box = cardBox(selected = a.prefs.modelPath == store.fileFor(s).absolutePath && store.isInstalled(s))
         box.addView(a.text(s.title, 16f, Ui.TEXT, bold = true))
-        val cpuTag = if (s.cpuOnly) " · CPU" else ""
-        box.addView(a.text("${ModelStore.human(s.sizeBytes)}$cpuTag · ${s.pitch}", 13f, Ui.MUTED).apply { setPadding(0, a.dp(4), 0, a.dp(8)) })
+        box.addView(a.text("${ModelStore.human(s.sizeBytes)} · ${s.pitch}", 13f, Ui.MUTED).apply { setPadding(0, a.dp(4), 0, a.dp(8)) })
 
         val dl = store.downloadOf(s)
         when {

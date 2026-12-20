@@ -494,7 +494,7 @@ class Bench(private val a: MainActivity) {
         report.append("Nox ${AppInfo.version(a)} · build ${AppInfo.build(a)} · commit ${AppInfo.commit(a)}\n")
         report.append("${Build.MANUFACTURER} ${Build.MODEL} · Android ${Build.VERSION.RELEASE} (API ${Build.VERSION.SDK_INT})\n")
         report.append("Lancé le ${SimpleDateFormat("dd/MM/yyyy HH:mm:ss", Locale.FRANCE).format(Date())}\n")
-        report.append("Modèle ${engine.modelLabel} · ${engine.backendLabel} · turbo MTP ${if (a.prefs.turbo) "oui" else "non"} · contexte ${a.prefs.contextTokens} jetons · vue ${if (engine.visionReady) "oui" else "non"} · température ${a.prefs.temperature}\n")
+        report.append("Modèle ${engine.modelLabel} · ${engine.backendLabel} · contexte ${a.prefs.contextTokens} jetons · vue ${if (engine.visionReady) "oui" else "non"} · température ${a.prefs.temperature}\n")
         report.append("${previous()}\n\n")
     }
 
@@ -592,7 +592,7 @@ class Bench(private val a: MainActivity) {
         val h = history()
         h.put(JSONObject().put("build", AppInfo.build(a)).put("model", a.engine.modelLabel).put("backend", a.engine.backendLabel)
             .put("ok", ok).put("n", n).put("harness", "$hOk/$hN").put("ttft", median).put("kinds", kinds)
-            .put("turbo", a.prefs.turbo).put("version", VERSION).put("bits", bits).put("at", System.currentTimeMillis()))
+            .put("version", VERSION).put("bits", bits).put("at", System.currentTimeMillis()))
         val keep = JSONArray()
         for (i in maxOf(0, h.length() - 30) until h.length()) keep.put(h.get(i))
         a.prefs.benchHistory = keep.toString()

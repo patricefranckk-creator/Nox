@@ -10,8 +10,6 @@ import com.google.ai.edge.litertlm.Conversation
 import com.google.ai.edge.litertlm.ConversationConfig
 import com.google.ai.edge.litertlm.Engine
 import com.google.ai.edge.litertlm.EngineConfig
-import com.google.ai.edge.litertlm.ExperimentalApi
-import com.google.ai.edge.litertlm.ExperimentalFlags
 import com.google.ai.edge.litertlm.Message
 import com.google.ai.edge.litertlm.MessageCallback
 import com.google.ai.edge.litertlm.ModelInfo
@@ -54,9 +52,7 @@ class LlmEngine(
         fun onSuggestions(list: List<String>) {}
     }
 
-    private data class Attempt(val kind: String, val mtp: Boolean, val ctx: Int, val audio: Boolean, val vision: Boolean) {
-        fun key() = kind + (if (mtp) "+MTP" else "") + (if (audio) "+A" else "") + (if (vision) "+V" else "") + "/" + ctx
-    }
+    private data class Attempt(val ctx: Int, val audio: Boolean, val vision: Boolean)
 
     private val worker = Executors.newSingleThreadExecutor { r -> Thread(r, "nox-llm").apply { priority = Thread.MAX_PRIORITY } }
     private val main = Handler(Looper.getMainLooper())
@@ -105,7 +101,7 @@ class LlmEngine(
             val spec = store.specForFile(file.name)
             modelLabel = spec?.title?.substringBefore("  ") ?: file.nameWithoutExtension
             val loadClock = NoxLog.chrono()
-            NoxLog.i("MOTEUR", "Chargement de ${file.name} (${NoxLog.gb(file.length())}) · demandé : ${prefs.backend.uppercase()}, turbo=${prefs.turbo}, " +
+            NoxLog.i("MOTEUR", "Chargement de ${file.name} (${NoxLog.gb(file.length())}) · CPU, " +
                 "contexte=${prefs.contextTokens}, écoute=${prefs.listenMode}, vue=${prefs.vision}, compétences=${prefs.skillsEnabled}")
             NoxLog.i("MOTEUR", "Avant chargement : ${NoxLog.memSnapshot()}")
             if (isGguf(file.name)) {
@@ -114,70 +110,40 @@ class LlmEngine(
             }
 
             val probeClock = NoxLog.chrono()
-            val info = cachedProbe(file)
-            NoxLog.i("MOTEUR", "Capacités du fichier (${probeClock.ms()} ms) : MTP=${info.mtp}, outils déclarés=${info.tools}")
-            val mtpCapable = prefs.turbo && info.mtp
+            val declaresTools = cachedProbe(file)
+            NoxLog.i("MOTEUR", "Capacités du fichier (${probeClock.ms()} ms) : outils déclarés=$declaresTools")
             // Les fichiers Gemma 4 E de litert-community ne déclarent pas le function calling dans leurs
             // métadonnées, alors que le modèle le gère : on l'active quand même (repli automatique si refus).
-            toolsCapable = info.tools || isGemmaE(file.name)
-            if (!info.tools && toolsCapable) NoxLog.i("MOTEUR", "Outils forcés : Gemma série E sait appeler des fonctions")
+            toolsCapable = declaresTools || isGemmaE(file.name)
+            if (!declaresTools && toolsCapable) NoxLog.i("MOTEUR", "Outils forcés : Gemma série E sait appeler des fonctions")
             val multimodal = isGemmaE(file.name)
             val wantAudio = prefs.listenMode == "native" && multimodal
             val wantVision = prefs.vision && multimodal
-            val wantGpu = prefs.backend == "gpu" && spec?.cpuOnly != true
             val ctxWanted = ResourceManager.contextFor(minOf(prefs.contextTokens, spec?.maxCtx ?: Int.MAX_VALUE))
 
-            // Cascade : toutes les variantes GPU, de la plus complète à la plus légère, puis le CPU.
-            val attempts = mutableListOf<Attempt>()
-            val modes = linkedSetOf(wantAudio to wantVision, wantAudio to false, false to false).toList()
-            if (wantGpu) for ((audio, vision) in modes) {
-                if (mtpCapable) attempts += Attempt("GPU", true, ctxWanted, audio, vision)
-                attempts += Attempt("GPU", false, ctxWanted, audio, vision)
-            }
-            for ((audio, vision) in modes) {
-                if (mtpCapable) attempts += Attempt("CPU", true, ctxWanted, audio, vision)
-                attempts += Attempt("CPU", false, ctxWanted, audio, vision)
-            }
-            // Contexte large refusé (mémoire) : on retente en 4K, GPU d'abord
-            if (ctxWanted > 4096) {
-                if (wantGpu) attempts += Attempt("GPU", false, 4096, wantAudio, false)
-                attempts += Attempt("CPU", false, 4096, false, false)
-            }
+            // Bancs du 15/12 : sur ce téléphone, le GPU est plus lent que le CPU et abîme chiffres et faits,
+            // le décodage spéculatif MTP fait rater les outils. Tout tourne donc sur CPU, sans MTP.
+            // Cascade : de la configuration la plus complète à la plus légère.
+            val attempts = linkedSetOf(wantAudio to wantVision, wantAudio to false, false to false).map { (audio, vision) -> Attempt(ctxWanted, audio, vision) }
+                .toMutableList()
+            if (ctxWanted > 4096) attempts += Attempt(4096, false, false)
 
-            NoxLog.d("MOTEUR", "Cascade prévue : " + attempts.joinToString(" → ") { "${it.kind}${if (it.mtp) "+MTP" else ""}${if (it.audio) "+A" else ""}${if (it.vision) "+V" else ""}/${it.ctx}" })
+            NoxLog.d("MOTEUR", "Cascade prévue : " + attempts.joinToString(" → ") { "CPU${if (it.audio) "+A" else ""}${if (it.vision) "+V" else ""}/${it.ctx}" })
             var lastErr: Throwable? = null
-            val bad = prefs.gpuBad
-            val damagedKey = GPU_DAMAGES + file.name
             for ((idx, a) in attempts.withIndex()) {
-                val key = a.key()
-                if (a.kind == "GPU" && damagedKey in bad) { NoxLog.i("MOTEUR", "Essai ${idx + 1} sauté : le GPU abîme le texte de ce modèle"); continue }
-                if (a.kind == "GPU" && key in bad) { NoxLog.i("MOTEUR", "Essai ${idx + 1} sauté : $key a déjà fait planter le pilote GPU"); continue }
-                if (a.kind == "GPU") prefs.gpuPending = key
-                post { onStatus("Démarrage ${a.kind}${if (a.mtp) " + turbo" else ""}${if (a.audio) " + oreille" else ""}${if (a.vision) " + vue" else ""}…") }
+                post { onStatus("Démarrage${if (a.audio) " + oreille" else ""}${if (a.vision) " + vue" else ""}…") }
                 val t0 = System.currentTimeMillis()
                 try {
-                    val e = createEngine(path, a)
-                    if (a.kind == "GPU") {
-                        post { onStatus("Vérification du GPU…") }
-                        if (!faithful(e)) {
-                            try { e.close() } catch (_: Throwable) {}
-                            prefs.gpuBad = prefs.gpuBad + damagedKey
-                            NoxLog.w("MOTEUR", "GPU abîme le texte → CPU (choix gardé pour ${file.name} ; repasser sur GPU dans les réglages pour réessayer)")
-                            post { onStatus("Le GPU abîme le texte : passage sur CPU…") }
-                            continue
-                        }
-                    }
-                    engine = e
+                    engine = createEngine(path, a)
                     ctxTokens = a.ctx
                     audioReady = a.audio
                     visionReady = a.vision
-                    backendLabel = a.kind + (if (a.mtp) "·MTP" else "")
+                    backendLabel = "CPU"
                     NoxLog.p("MOTEUR", "Moteur prêt en ${System.currentTimeMillis() - t0} ms · essai ${idx + 1}/${attempts.size} · " +
-                        "${a.kind}${if (a.mtp) "+MTP" else ""} · oreille=${a.audio} · vue=${a.vision} · contexte=${a.ctx}")
+                        "CPU · oreille=${a.audio} · vue=${a.vision} · contexte=${a.ctx}")
                     break
                 } catch (t: Throwable) {
-                    if (a.kind == "GPU") prefs.gpuPending = ""
-                    NoxLog.w("MOTEUR", "Essai ${idx + 1} échoué en ${System.currentTimeMillis() - t0} ms (${a.kind}${if (a.mtp) "+MTP" else ""}, oreille=${a.audio}, vue=${a.vision})", t)
+                    NoxLog.w("MOTEUR", "Essai ${idx + 1} échoué en ${System.currentTimeMillis() - t0} ms (oreille=${a.audio}, vue=${a.vision})", t)
                     lastErr = t
                 }
             }
@@ -192,12 +158,10 @@ class LlmEngine(
                 conversation = newConversation(history)
                 NoxLog.p("MOTEUR", "Conversation prête en ${prefill.ms()} ms (consigne + ${if (skillsActive) "outils + " else ""}historique pré-calculés, ≈${(charsInContext / CHARS_PER_TOKEN).toInt()} jetons)")
                 NoxLog.p("MOTEUR", "Chargement total ${loadClock.ms()} ms · ${NoxLog.memSnapshot()}")
-                prefs.gpuPending = ""
                 ready = true
                 val extras = listOfNotNull(if (audioReady) "oreille" else null, if (visionReady) "vue" else null, if (skillsActive) "compétences" else null)
                 post { onResult(true, "$modelLabel · $backendLabel" + if (extras.isEmpty()) "" else " · " + extras.joinToString(" + ")) }
             } catch (t: Throwable) {
-                prefs.gpuPending = ""
                 NoxLog.e("MOTEUR", "Création de la conversation impossible", t)
                 closeInternal()
                 post { onResult(false, "Erreur conversation : ${t.message}") }
@@ -205,63 +169,20 @@ class LlmEngine(
         }
     }
 
-    /**
-     * Banc du 15/12 : Gemma 4 E2B sur le GPU de certaines puces double ou change des chiffres et se trompe
-     * de faits (54/75 contre 59/75 sur CPU). Juste après le chargement GPU, le modèle recopie une phrase
-     * pleine de chiffres sans hasard ; une seule erreur suffit à repasser sur CPU.
-     */
-    private fun faithful(e: Engine): Boolean {
-        val t = NoxLog.chrono()
-        var conv: Conversation? = null
-        return try {
-            conv = e.createConversation(ConversationConfig(
-                samplerConfig = SamplerConfig(topK = 1, topP = 1.0, temperature = 0.0),
-                extraContext = mapOf("enable_thinking" to false),
-            ))
-            val sb = StringBuilder()
-            val latch = java.util.concurrent.CountDownLatch(1)
-            conv.sendMessageAsync(Message.user(Contents.of(Content.Text("Recopie exactement cette phrase, sans rien ajouter : $FIDELITY_TEXT"))), object : MessageCallback {
-                override fun onMessage(message: Message) { sb.append(message.toString()) }
-                override fun onDone() { latch.countDown() }
-                override fun onError(throwable: Throwable) { latch.countDown() }
-            })
-            if (!latch.await(FIDELITY_TIMEOUT_S, java.util.concurrent.TimeUnit.SECONDS)) {
-                try { conv.cancelProcess() } catch (_: Throwable) {}
-                NoxLog.w("MOTEUR", "Vérification GPU sans réponse en ${t.ms()} ms : GPU gardé")
-                return true
-            }
-            val got = sb.toString().replace('\u202f', ' ').replace('\u00a0', ' ').trim()
-            val digits = { x: String -> x.filter { it.isDigit() } }
-            val ok = digits(got) == digits(FIDELITY_TEXT)
-            NoxLog.i("MOTEUR", "Vérification GPU (${t.ms()} ms) : « ${got.take(100)} » → ${if (ok) "fidèle" else "abîmée"}")
-            ok
-        } catch (x: Throwable) {
-            NoxLog.w("MOTEUR", "Vérification GPU impossible : GPU gardé", x)
-            true
-        } finally {
-            try { conv?.close() } catch (_: Throwable) {}
-        }
-    }
-
-    private data class Probe(val mtp: Boolean, val tools: Boolean)
-
-    /** L'analyse du fichier coûte ~2 s : on la garde en cache (clé = nom + taille). */
-    private fun cachedProbe(f: File): Probe {
+    /** Le fichier déclare-t-il les appels d'outils ? L'analyse coûte ~2 s : gardée en cache (clé = nom + taille). */
+    private fun cachedProbe(f: File): Boolean {
         val sp = ctx.getSharedPreferences("nox_probe", Context.MODE_PRIVATE)
         val key = "${f.name}:${f.length()}"
-        sp.getString(key, null)?.split(',')?.let { v -> if (v.size == 2) return Probe(v[0] == "1", v[1] == "1") }
-        val p = probe(f.absolutePath)
-        sp.edit().putString(key, "${if (p.mtp) 1 else 0},${if (p.tools) 1 else 0}").apply()
-        return p
+        sp.getString(key, null)?.substringAfterLast(',')?.takeIf { it == "0" || it == "1" }?.let { return it == "1" }
+        val tools = probe(f.absolutePath)
+        sp.edit().putString(key, if (tools) "1" else "0").apply()
+        return tools
     }
 
-    private fun probe(path: String): Probe = try {
-        ModelInfo.from(path).use { info ->
-            if (info is ModelInfo.Llm) Probe(info.hasSpeculativeDecodingSupport(), info.supportsFunctionCalling())
-            else Probe(false, false)
-        }
+    private fun probe(path: String): Boolean = try {
+        ModelInfo.from(path).use { info -> info is ModelInfo.Llm && info.supportsFunctionCalling() }
     } catch (t: Throwable) {
-        Probe(false, true) // inconnu : on tente, la conversation se rabat sans outils si besoin
+        true // inconnu : on tente, la conversation se rabat sans outils si besoin
     }
 
     /** Les modèles « E » de Gemma (3n, 4) embarquent des encodeurs audio et image. */
@@ -271,26 +192,21 @@ class LlmEngine(
             (n.contains("e2b") || n.contains("e4b"))
     }
 
-    @OptIn(ExperimentalApi::class)
     private fun createEngine(path: String, a: Attempt): Engine {
-        val backend: Backend = if (a.kind == "GPU") Backend.GPU() else Backend.CPU(threadCount = bigCores())
         val cfg = EngineConfig(
             modelPath = path,
-            backend = backend,
-            audioBackend = if (a.audio) Backend.CPU(threadCount = 2) else null, // l'encodeur audio doit être sur CPU
-            visionBackend = if (a.vision) (if (a.kind == "GPU") Backend.GPU() else Backend.CPU(threadCount = bigCores())) else null,
+            backend = Backend.CPU(threadCount = bigCores()),
+            audioBackend = if (a.audio) Backend.CPU(threadCount = 2) else null,
+            visionBackend = if (a.vision) Backend.CPU(threadCount = bigCores()) else null,
             maxNumTokens = a.ctx,
             cacheDir = File(ctx.cacheDir, "litert").apply { mkdirs() }.absolutePath,
         )
-        ExperimentalFlags.enableSpeculativeDecoding = a.mtp
         val e = Engine(cfg)
         try {
             e.initialize()
         } catch (t: Throwable) {
             try { e.close() } catch (_: Throwable) {}
             throw t
-        } finally {
-            ExperimentalFlags.enableSpeculativeDecoding = false
         }
         return e
     }
@@ -1010,10 +926,6 @@ class LlmEngine(
         const val CHARS_PER_TOKEN = 3.6
         /** Part de la mémoire de travail qu'on s'autorise à remplir (l'estimation caractères→jetons est approximative). */
         private const val USABLE = 0.78
-        /** Marque, dans les configurations GPU écartées, un modèle dont le GPU abîme le texte. */
-        private const val GPU_DAMAGES = "texte abîmé:"
-        private const val FIDELITY_TEXT = "Le colis 4817 arrive le 23/12 à 16 h 45, code 30 571."
-        private const val FIDELITY_TIMEOUT_S = 25L
         /** Place gardée pour la réponse (≈ 350 jetons). */
         private const val ANSWER_RESERVE = 1300
         /** Au-delà de ce volume d'extraits, la conversation est allégée après la réponse. */

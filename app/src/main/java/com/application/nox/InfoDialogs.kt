@@ -201,7 +201,7 @@ object HelpDialog {
         item("Diagnostic complet", "Menu → Diagnostic complet : Nox teste tout (modèle, réponses, bibliothèque, web, voix, pilotage…) et écrit un rapport dans Téléchargements/Nox à m'envoyer.")
 
         sec("Si ça coince")
-        item("Plantage au chargement", "Réglages › Moteur : CPU, contexte 2K, turbo désactivé. Après un plantage GPU, Nox repasse en CPU tout seul.")
+        item("Plantage au chargement", "Réglages › Moteur : contexte 2K, ou désactive la vue.")
         item("Lent avant le 1er mot", "Contexte 2K, couper la vue, et fermer les autres applis. Le journal (filtre Perfs) montre où part le temps.")
         item("Il ne comprend pas ma voix", "Réglages › Voix : essaie l'autre mode (oreille Gemma ↔ reconnaissance du téléphone).")
         item("Pilotage grisé", "Android 13+ : Infos de l'appli › ⋮ › Autoriser les paramètres restreints, puis réactive l'accès.")

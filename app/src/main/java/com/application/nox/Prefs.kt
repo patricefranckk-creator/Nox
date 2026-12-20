@@ -10,16 +10,6 @@ class Prefs(ctx: Context) {
         get() = sp.getString("model_path", "") ?: ""
         set(v) = sp.edit().putString("model_path", v).apply()
 
-    /** "gpu" (rapide, défaut) ou "cpu" (secours). */
-    var backend: String
-        get() = sp.getString("backend", "gpu") ?: "gpu"
-        set(v) { sp.edit().putString("backend", v).commit() }
-
-    /** Décodage spéculatif MTP (jusqu'à ~1,7× plus rapide sur Gemma 4). */
-    var turbo: Boolean
-        get() = sp.getBoolean("turbo", true)
-        set(v) = sp.edit().putBoolean("turbo", v).apply()
-
     /** Fenêtre de contexte (tokens). 4096 = bon compromis vitesse/mémoire avec 8 Go. */
     var contextTokens: Int
         get() = sp.getInt("ctx", 4096)
@@ -144,20 +134,10 @@ class Prefs(ctx: Context) {
         get() = sp.getLong("load_started_at", 0L)
         set(v) { sp.edit().putLong("load_started_at", v).commit() }
 
-    /** Configuration GPU en cours de démarrage (ex. « GPU+MTP+A+V/4096 ») : si l'appli meurt, c'est elle. */
-    var gpuPending: String
-        get() = sp.getString("gpu_pending", "") ?: ""
-        set(v) { sp.edit().putString("gpu_pending", v).commit() }
-
-    /** Configurations GPU qui ont fait planter le pilote : la cascade les saute. */
     /** Fils retenus par le réglage automatique pour un modèle GGUF : « écriture,lecture », vide si jamais mesuré. */
     /** Réglage des fils GGUF mesuré avec les réserves de fils fixées (« v2 » : l'ancien réglage, sans réserve, est remesuré). */
     fun ggufThreads(file: String): String = sp.getString("gguf_threads_v2_$file", "") ?: ""
     fun setGgufThreads(file: String, v: String) { sp.edit().remove("gguf_threads_$file").putString("gguf_threads_v2_$file", v).apply() }
-
-    var gpuBad: Set<String>
-        get() = sp.getStringSet("gpu_bad", emptySet())?.toSet() ?: emptySet()
-        set(v) { sp.edit().putStringSet("gpu_bad", v).commit() }
 
     /** Nox reste éveillé en arrière-plan (service de premier plan, notification permanente). */
     var background: Boolean

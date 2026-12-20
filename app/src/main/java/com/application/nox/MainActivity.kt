@@ -561,24 +561,11 @@ class MainActivity : Activity(), VoiceIn.Listener, VoiceOut.Listener, AudioCaptu
     fun loadModel() {
         if (Nox.loading) {
             reloadAfterLoad = true
-            NoxLog.i("MOTEUR", "Changement de moteur demandé pendant le chargement : appliqué dès la fin (${prefs.backend.uppercase()})")
+            NoxLog.i("MOTEUR", "Changement de réglage moteur pendant le chargement : appliqué dès la fin")
             toast("Nox finit de se charger : le changement sera appliqué juste après")
             return
         }
         Nox.loading = true
-        // Garde-fou GPU : la configuration qui a fait planter le pilote est écartée, on tente la suivante, plus légère.
-        val pending = prefs.gpuPending
-        if (pending.isNotEmpty()) {
-            val crash = crashedSince(prefs.loadStartedAt)
-            if (crash != null) {
-                prefs.gpuBad = prefs.gpuBad + pending
-                NoxLog.e("MOTEUR", "Le GPU a planté ($crash) avec $pending : configuration écartée, essai d'une version plus légère · écartées : ${prefs.gpuBad.joinToString()}")
-                toast("Le GPU a planté avec $pending : Nox essaie une configuration GPU plus légère")
-            } else {
-                NoxLog.i("MOTEUR", "Démarrage GPU $pending interrompu sans plantage (fermeture, mise à jour…) : rien d'écarté")
-            }
-            prefs.gpuPending = ""
-        }
         prefs.loadStartedAt = System.currentTimeMillis()
         prefs.loadInProgress = true
         voiceOut.stop(); stopListening()
@@ -593,18 +580,6 @@ class MainActivity : Activity(), VoiceIn.Listener, VoiceOut.Listener, AudioCaptu
             if (reloadAfterLoad) { reloadAfterLoad = false; loadModel() }
         }
     }
-
-    /** Le processus est-il mort d'un plantage (natif, mémoire) depuis ce moment ? Renvoie la raison, ou null. */
-    private fun crashedSince(t: Long): String? = try {
-        val e = getSystemService(android.app.ActivityManager::class.java).getHistoricalProcessExitReasons(packageName, 0, 1).firstOrNull()
-        when {
-            e == null || e.timestamp < t -> null
-            e.reason == android.app.ApplicationExitInfo.REASON_CRASH_NATIVE -> "plantage natif"
-            e.reason == android.app.ApplicationExitInfo.REASON_LOW_MEMORY -> "manque de mémoire"
-            e.reason == android.app.ApplicationExitInfo.REASON_CRASH -> "plantage"
-            else -> null
-        }
-    } catch (_: Throwable) { null }
 
     private fun onLoadStatus(s: String) {
         if (mode == NeuronView.State.OFF) { statusText.text = s; voicePage.caption(s) }

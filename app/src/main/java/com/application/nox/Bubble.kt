@@ -32,7 +32,8 @@ import kotlin.math.hypot
 /**
  * La bulle Nox : un petit neurone flottant par-dessus les autres applis quand Nox est en arrière-plan.
  * Touche : parler (ou interrompre, ou « j'ai fini ») · appui long : petite fenêtre pour écrire une
- * commande · glisser : déplacer, elle se range contre le bord. Son anneau prend la couleur de l'état, et la réponse s'affiche à côté.
+ * commande · glisser : déplacer, elle se range contre le bord ; lâchée sur la cible ✕ en bas de l'écran, elle disparaît
+ * jusqu'à la prochaine sortie de Nox. Son anneau prend la couleur de l'état, et la réponse s'affiche à côté.
  * Fenêtre d'accessibilité si le pilotage est activé (aucune autorisation de plus), sinon superposition.
  */
 object Bubble {
@@ -47,6 +48,9 @@ object Bubble {
     private var labelParams: WindowManager.LayoutParams? = null
     private var pulse: ObjectAnimator? = null
     private var panel: View? = null
+    private var target: TextView? = null
+    private var targetParams: WindowManager.LayoutParams? = null
+    private var overTarget = false
     private var lastY = -1
     private var onLeft = false
     private val hideLabel = Runnable { removeLabel() }
@@ -116,6 +120,7 @@ object Bubble {
         main.removeCallbacks(hideLabel)
         removeLabel()
         closePanel()
+        removeTarget()
         pulse?.cancel(); pulse = null
         bubble?.let { v -> try { wm?.removeView(v) } catch (_: Throwable) {} }
         bubble = null; ring = null; bubbleParams = null; wm = null; host = null
@@ -254,6 +259,59 @@ object Bubble {
         try { wm?.removeView(v) } catch (_: Throwable) {}
     }
 
+    /** Cible ✕ en bas de l'écran, visible pendant qu'on fait glisser la bulle. */
+    private fun showTarget(c: Context) {
+        val w = wm ?: return
+        val bp = bubbleParams ?: return
+        if (target != null) return
+        val size = c.dp(64)
+        val dm = c.resources.displayMetrics
+        val tv = TextView(c).apply {
+            text = "✕"
+            textSize = 22f
+            gravity = Gravity.CENTER
+            setTextColor(0xFFFFFFFF.toInt())
+            background = GradientDrawable().apply {
+                shape = GradientDrawable.OVAL
+                setColor(0xCC1A2236.toInt())
+                setStroke(c.dp(2), Ui.FAINT)
+            }
+            elevation = c.dp(6).toFloat()
+            contentDescription = "Lâcher ici pour fermer la bulle"
+        }
+        val lp = WindowManager.LayoutParams(size, size, bp.type,
+            WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE or WindowManager.LayoutParams.FLAG_LAYOUT_NO_LIMITS,
+            PixelFormat.TRANSLUCENT).apply {
+            gravity = Gravity.TOP or Gravity.START
+            x = (dm.widthPixels - size) / 2
+            y = dm.heightPixels - size - c.dp(56)
+        }
+        try { w.addView(tv, lp) } catch (_: Throwable) { return }
+        tv.alpha = 0f; tv.animate().alpha(1f).setDuration(150).start()
+        target = tv; targetParams = lp; overTarget = false
+    }
+
+    /** La bulle est-elle au-dessus de la cible ? Met la cible en évidence quand c'est le cas. */
+    private fun checkTarget(c: Context, p: WindowManager.LayoutParams, size: Int): Boolean {
+        val tv = target ?: return false
+        val tp = targetParams ?: return false
+        val dx = (p.x + size / 2) - (tp.x + tp.width / 2)
+        val dy = (p.y + size / 2) - (tp.y + tp.height / 2)
+        val over = hypot(dx.toFloat(), dy.toFloat()) < c.dp(80)
+        if (over != overTarget) {
+            overTarget = over
+            (tv.background as? GradientDrawable)?.setColor(if (over) Ui.DANGER else 0xCC1A2236.toInt())
+            tv.animate().scaleX(if (over) 1.25f else 1f).scaleY(if (over) 1.25f else 1f).setDuration(120).start()
+            if (over) tv.performHapticFeedback(android.view.HapticFeedbackConstants.LONG_PRESS)
+        }
+        return over
+    }
+
+    private fun removeTarget() {
+        target?.let { v -> try { wm?.removeView(v) } catch (_: Throwable) {} }
+        target = null; targetParams = null; overTarget = false
+    }
+
     private fun openNox(c: Context) {
         hide()
         c.startActivity(Intent(c, MainActivity::class.java)
@@ -283,17 +341,22 @@ object Bubble {
                 }
                 MotionEvent.ACTION_MOVE -> {
                     val dx = e.rawX - downX; val dy = e.rawY - downY
-                    if (!moved && hypot(dx, dy) > c.dp(10)) { moved = true; main.removeCallbacks(long); removeLabel() }
+                    if (!moved && hypot(dx, dy) > c.dp(10)) { moved = true; main.removeCallbacks(long); removeLabel(); showTarget(c) }
                     if (moved) {
                         p.x = (startX + dx).toInt(); p.y = (startY + dy).toInt()
                         try { wm?.updateViewLayout(v, p) } catch (_: Throwable) {}
+                        checkTarget(c, p, size)
                     }
                 }
                 MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> {
                     main.removeCallbacks(long)
                     v.animate().scaleX(1f).scaleY(1f).setDuration(120).start()
                     val dm = c.resources.displayMetrics
-                    if (moved) {
+                    if (moved && overTarget) {
+                        NoxLog.i("BULLE", "Bulle fermée (cible ✕) : elle reviendra à la prochaine sortie de Nox")
+                        hide()
+                    } else if (moved) {
+                        removeTarget()
                         onLeft = p.x + size / 2 < dm.widthPixels / 2
                         val target = if (onLeft) c.dp(6) else dm.widthPixels - size - c.dp(6)
                         p.y = p.y.coerceIn(c.dp(24), dm.heightPixels - size - c.dp(24))

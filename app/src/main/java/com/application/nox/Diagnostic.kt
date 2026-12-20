@@ -251,7 +251,7 @@ class Diagnostic(private val a: MainActivity) {
             val ok = store.isInstalled(s)
             if (ok) installed++
             c.line("${if (ok) "●" else "○"} ${s.title} · ${s.file} · ${if (f.exists()) NoxLog.gb(f.length()) else "absent"} (attendu ≥ ${NoxLog.gb(s.minBytes)})" +
-                (if (s.cpuOnly) " · CPU seul" else "") + " · contexte max ${s.maxCtx}")
+" · contexte max ${s.maxCtx}")
             if (f.exists() && !ok) c.warn("${s.file} incomplet (${NoxLog.gb(f.length())}) : téléchargement interrompu ?")
         }
         val ggufs = store.localModels().filter { it.name.endsWith(".gguf", ignoreCase = true) }
@@ -275,11 +275,8 @@ class Diagnostic(private val a: MainActivity) {
         c.line("Prêt : ${oui(en.ready)} · occupé : ${oui(en.busy)} · chargement en cours : ${oui(Nox.loading)}")
         c.line("Modèle : ${en.modelLabel.ifBlank { "—" }} · moteur : ${en.backendLabel.ifBlank { "—" }}")
         c.line("Audio natif : ${oui(en.audioReady)} · vision : ${oui(en.visionReady)} · outils actifs : ${oui(en.skillsActive)}")
-        c.line("Contexte rempli : ${en.contextPct()} % · réglage ${Nox.prefs.contextTokens} jetons · backend demandé ${Nox.prefs.backend} · turbo ${oui(Nox.prefs.turbo)}")
-        c.line("Configurations GPU écartées (plantage du pilote) : ${Nox.prefs.gpuBad.joinToString().ifBlank { "aucune" }}")
-        if (Nox.prefs.backend == "gpu" && en.backendLabel.startsWith("CPU") && !en.gguf) c.warn("GPU choisi mais le moteur tourne en CPU")
+        c.line("Contexte rempli : ${en.contextPct()} % · réglage ${Nox.prefs.contextTokens} jetons")
         if (!en.ready) c.fail("Le modèle n'est pas chargé : les tests de génération seront sautés")
-        else if (en.backendLabel.contains("CPU", true) && !en.gguf) c.warn("Le modèle tourne sur CPU : plus lent qu'en GPU")
         c.summary = if (en.ready) "${en.modelLabel} · ${en.backendLabel}" else "non chargé"
     }
 
@@ -337,7 +334,7 @@ class Diagnostic(private val a: MainActivity) {
         c.summary = "$passed/${prompts.size} réponses justes · 1er mot ${medTtft} ms · ${"%.1f".format(Locale.FRANCE, avgTps)} tok/s"
     }
 
-    /** Faux quand Gemma abîme des chiffres en recopiant une phrase (vu sur le banc du 01/12 avec le turbo MTP). */
+    /** Faux quand Gemma abîme des chiffres en recopiant une phrase. */
     @Volatile private var digitsOk: Boolean? = null
 
     /** Recopie mot pour mot d'une phrase pleine de chiffres : détecte les jetons perdus ou doublés à la génération. */
@@ -357,8 +354,8 @@ class Diagnostic(private val a: MainActivity) {
         val parts = listOf("4817", "23/12", "16 h 45", "30 571")
         val missing = parts.filter { !got.replace('\u202f', ' ').replace('\u00a0', ' ').contains(it) }
         digitsOk = missing.isEmpty()
-        c.line("Recopie de chiffres : « ${got.take(120)} » → ${if (missing.isEmpty()) "fidèle" else "abîmée (${missing.joinToString()})"} · turbo MTP ${oui(Nox.prefs.turbo)}")
-        if (missing.isNotEmpty()) c.warn("Gemma abîme des chiffres en recopiant${if (Nox.prefs.turbo) " : essaie sans le turbo MTP" else ""}")
+        c.line("Recopie de chiffres : « ${got.take(120)} » → ${if (missing.isEmpty()) "fidèle" else "abîmée (${missing.joinToString()})"}")
+        if (missing.isNotEmpty()) c.warn("Gemma abîme des chiffres en recopiant")
     }
 
     private fun math(c: Check) {
@@ -739,14 +736,12 @@ class Diagnostic(private val a: MainActivity) {
         val tips = ArrayList<String>()
         val en = Nox.engine
         if (Nox.store.embedFile() == null) tips += "Installer EmbeddingGemma (Menu › Modèles) : la recherche dans les fiches comprendrait le sens, pas seulement les mots."
-        if (en.ready && !en.gguf && en.backendLabel.contains("CPU", true)) tips += "Passer le moteur en GPU dans les réglages : réponses nettement plus rapides."
         val counts = journalCounts()
         if ((counts["mémoire de travail pleine"] ?: 0) > 0) tips += "La mémoire de travail se remplit : touche « Nouvelle conversation » plus souvent, ou augmente le contexte si la RAM le permet."
         if ((counts["appels d'outil écrits en texte"] ?: 0) + (counts["appels d'outil mal formés rattrapés"] ?: 0) > 2)
             tips += "Gemma écrit souvent ses appels d'outil en texte : envoie-moi ce diagnostic, je simplifierai la description des outils concernés."
         val turns = NoxLog.turns()
-        if (digitsOk == false) tips += if (Nox.prefs.turbo) "Gemma abîme des chiffres (heures, calculs, dates) : désactive « Turbo MTP » dans les réglages et relance le banc pour comparer."
-            else "Gemma abîme des chiffres même sans turbo : envoie-moi ce diagnostic."
+        if (digitsOk == false) tips += "Gemma abîme des chiffres (heures, calculs, dates) : envoie-moi ce diagnostic."
         val text = turns.filter { it.mode == "texte" }.map { it.ttftMs }.sorted()
         if (text.isNotEmpty() && text[text.size / 2] > 2500) tips += "Le 1er mot arrive en ${text[text.size / 2]} ms (médiane) : une consigne plus courte aiderait."
         val ragSlow = turns.filter { it.ragMs > 800 }

@@ -25,8 +25,6 @@ class SettingsDialog(private val a: MainActivity) {
 
     fun show() {
         // Valeurs de départ pour savoir quoi recharger
-        val oldBackend = p.backend
-        val oldTurbo = p.turbo
         val oldCtx = p.contextTokens
         val oldVision = p.vision
         val oldPersona = p.persona
@@ -137,20 +135,13 @@ class SettingsDialog(private val a: MainActivity) {
 
         // ---------------- Moteur
         body.addView(a.sectionTitle("Moteur (performances)"))
-        val backend = radios(listOf("gpu" to "GPU Adreno (rapide)", "cpu" to "CPU (secours)"), p.backend)
-        body.addView(backend)
-        val running = if (a.engine.ready) a.engine.backendLabel.ifBlank { "—" } else "chargement en cours"
-        body.addView(a.text("Moteur actuel : $running" + if (p.gpuBad.isEmpty()) "" else " · GPU écartés après plantage : ${p.gpuBad.joinToString()}",
-            12f, if (p.backend == "gpu" && running.startsWith("CPU")) Ui.AMBER else Ui.MUTED).apply { setPadding(0, a.dp(2), 0, a.dp(6)) })
-        val turbo = switch("Turbo MTP (décodage spéculatif)", p.turbo)
-        body.addView(turbo)
         val vision = switch("Vue 📷 : Gemma regarde tes photos (+ ~300 Mo de RAM)", p.vision)
         body.addView(vision)
         body.addView(label("Mémoire de travail (contexte)"))
         val ctx = radios(listOf("2048" to "2K · le plus rapide", "4096" to "4K · conseillé", "8192" to "8K · longues discussions"), p.contextTokens.toString())
         body.addView(ctx)
         body.addView(a.text(
-            "Les changements de moteur rechargent le modèle (quelques secondes). Si l'appli se ferme au chargement, passe en CPU ou en contexte 2K.",
+            "Ces changements rechargent le modèle (quelques secondes). Si l'appli se ferme au chargement, passe en contexte 2K.",
             12f, Ui.MUTED).apply { setPadding(0, a.dp(8), 0, 0) })
 
         var saved = false
@@ -167,9 +158,6 @@ class SettingsDialog(private val a: MainActivity) {
             p.autoSpeak = autoSpeak.isChecked
             p.handsFree = handsFree.isChecked
             commitVoice()
-            p.backend = checkedTag(backend) ?: "gpu"
-            if (p.backend == "gpu" && oldBackend != "gpu") p.gpuBad = emptySet()
-            p.turbo = turbo.isChecked
             p.vision = vision.isChecked
             p.contextTokens = checkedTag(ctx)?.toIntOrNull() ?: 4096
             p.listenMode = checkedTag(listen) ?: "android"
@@ -186,7 +174,7 @@ class SettingsDialog(private val a: MainActivity) {
             }
             p.confirmSensitive = confirm.isChecked
 
-            val reload = p.backend != oldBackend || p.turbo != oldTurbo || p.contextTokens != oldCtx || p.listenMode != oldListen || p.vision != oldVision
+            val reload = p.contextTokens != oldCtx || p.listenMode != oldListen || p.vision != oldVision
             val reconv = changedPrompt || p.persona != oldPersona || p.temperature != oldTemp || p.userName != oldName
             when {
                 reload -> { a.applyLightSettings(); a.loadModel() }

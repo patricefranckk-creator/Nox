@@ -200,17 +200,6 @@ class GaugePanel(private val a: MainActivity, private val root: FrameLayout, pri
     var isOpen = false; private set
     var onChange: ((Boolean) -> Unit)? = null
 
-    /** Occupation du moteur de Nox, échantillonnée tous les 100 ms sur les 2 dernières secondes. */
-    private val busySamples = ArrayDeque<Boolean>()
-    private val busyTick = object : Runnable {
-        override fun run() {
-            if (!isOpen) return
-            busySamples.addLast(Nox.engine.busy)
-            while (busySamples.size > 20) busySamples.removeFirst()
-            handler.postDelayed(this, 100)
-        }
-    }
-    private fun busyPct(): Float = if (busySamples.isEmpty()) 0f else busySamples.count { it } * 100f / busySamples.size
     private val backCb by lazy { android.window.OnBackInvokedCallback { close() } }
 
     private val tick = object : Runnable {
@@ -255,10 +244,8 @@ class GaugePanel(private val a: MainActivity, private val root: FrameLayout, pri
         panel.visibility = View.VISIBLE
         panel.alpha = 0f; panel.translationY = -a.dp(16).toFloat()
         panel.animate().alpha(1f).translationY(0f).setDuration(200).start()
-        busySamples.clear()
         refresh()
         handler.postDelayed(tick, 1000)
-        handler.post(busyTick)
         if (android.os.Build.VERSION.SDK_INT >= 33)
             a.onBackInvokedDispatcher.registerOnBackInvokedCallback(android.window.OnBackInvokedDispatcher.PRIORITY_OVERLAY, backCb)
         onChange?.invoke(true)
@@ -269,7 +256,6 @@ class GaugePanel(private val a: MainActivity, private val root: FrameLayout, pri
         if (!isOpen) return
         isOpen = false
         handler.removeCallbacks(tick)
-        handler.removeCallbacks(busyTick)
         if (android.os.Build.VERSION.SDK_INT >= 33) a.onBackInvokedDispatcher.unregisterOnBackInvokedCallback(backCb)
         scrim.visibility = View.GONE
         panel.animate().alpha(0f).translationY(-a.dp(12).toFloat()).setDuration(160).withEndAction { panel.visibility = View.GONE }.start()
@@ -283,16 +269,10 @@ class GaugePanel(private val a: MainActivity, private val root: FrameLayout, pri
         nox.set(s.noxRss * 100f / s.ramTotal, NoxLog.gb(s.noxRss), Ui.ACCENT, "sur ${NoxLog.gb(s.ramTotal)} · dont modèle ${NoxLog.gb(s.nativeHeap)}")
         cpu.set(s.noxCpuPct, "${s.noxCpuPct.toInt()} %", level(s.noxCpuPct, 60f, 85f),
             "${Runtime.getRuntime().availableProcessors()} cœurs · puce à ${s.cpuFreqPct.toInt()} %")
-        val onGpu = e.ready && e.backendLabel.startsWith("GPU")
         val speed = NoxLog.lastTurn()?.takeIf { it.tps > 0 }?.let { String.format(Locale.FRANCE, " · dernier tour %.1f tok/s", it.tps) } ?: ""
         when {
             s.gpuPct != null -> gpu.set(s.gpuPct, "${s.gpuPct.toInt()} %", 0xFF5FD39A.toInt(),
-                "charge réelle" + (s.gpuFreqMhz?.let { " · $it MHz" } ?: "") + if (onGpu) " · Nox sur GPU" else " · Nox sur CPU")
-            onGpu -> {
-                val busy = busyPct()
-                gpu.set(busy, if (e.busy) "${busy.toInt()} %" else "repos", 0xFF5FD39A.toInt(),
-                    "occupé par Nox (temps de calcul)$speed · charge exacte bloquée par Android")
-            }
+                "charge réelle" + (s.gpuFreqMhz?.let { " · $it MHz" } ?: "") + " · Nox sur CPU")
             e.ready -> gpu.set(0f, "CPU", Ui.MUTED, "Nox tourne sur CPU : GPU non utilisé$speed")
             else -> gpu.set(0f, "—", Ui.MUTED, "modèle non chargé")
         }
