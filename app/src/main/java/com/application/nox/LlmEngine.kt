@@ -974,9 +974,9 @@ class LlmEngine(
         /** En GGUF, extraits (bibliothèque, internet) limités : llama.cpp les lit à ~15-20 jetons/s sur processeur. */
         private const val GGUF_CONTEXT_CHARS = 2000
         /** Fiches injectées automatiquement en GGUF : 2 passages ciblés (≈ 170 jetons avec le cadre). */
-        private const val GGUF_RAG_HITS = 2
-        private const val GGUF_RAG_PER_HIT = 260
-        private const val GGUF_RAG_CHARS = 800
+        private const val GGUF_RAG_HITS = 3
+        private const val GGUF_RAG_PER_HIT = 420
+        private const val GGUF_RAG_CHARS = 1000
         /** En GGUF, historique repris à l'ouverture (~500 jetons, relus en 25-35 s pendant que tu lis). */
         private const val GGUF_HISTORY_CHARS = 1800
 

@@ -610,13 +610,40 @@ class Library(private val ctx: Context, private val store: ModelStore) {
         // cadre net : ces notes viennent de Nox, pas de l'utilisateur, et ne doivent pas être commentées
         val sb = StringBuilder("[Notes de référence trouvées automatiquement par Nox, pas envoyées par l'utilisateur. " +
             "Sers-t'en seulement si elles répondent à son message ; sinon ignore-les complètement et n'en parle pas.]\n")
-        for (h in hits) {
-            val body = h.chunk.text.replace('\n', ' ').let { if (focus != null && perHit > 0) Text.excerpt(it, focus, perHit) else it }
-            val line = "• ${h.chunk.title} : $body\n"
+        for ((title, text) in mergeNeighbours(hits)) {
+            val body = text.replace('\n', ' ').let { if (focus != null && perHit > 0) Text.excerpt(it, focus, perHit) else it }
+            val line = "• $title : $body\n"
             if (sb.length + line.length > maxChars) { if (sb.length < maxChars - 200) sb.append(line.take(maxChars - sb.length - 4)).append("…\n"); break }
             sb.append(line)
         }
         return sb.toString()
+    }
+
+    /**
+     * Les passages Freekipedia se chevauchent d'une phrase : deux voisins de la même fiche sont recousus
+     * en un seul texte, pour que le modèle ne lise pas deux fois la même phrase.
+     */
+    private fun mergeNeighbours(hits: List<Hit>): List<Pair<String, String>> {
+        val out = ArrayList<Triple<String, String, Long>>()
+        for (h in hits) {
+            val c = h.chunk
+            val i = out.indexOfFirst { (src, text, _) -> src == c.source && (stitch(text, c.text) != null || stitch(c.text, text) != null) }
+            if (i < 0) { out += Triple(c.source, c.text, c.id); continue }
+            val (src, text, id) = out[i]
+            val merged = if (c.id > id) stitch(text, c.text) ?: stitch(c.text, text) else stitch(c.text, text) ?: stitch(text, c.text)
+            out[i] = Triple(src, merged!!, minOf(id, c.id))
+        }
+        return out.map { (src, text, _) -> (hits.first { it.chunk.source == src }.chunk.title) to text }
+    }
+
+    /** « a » puis « b » si la fin de « a » est le début de « b » (en-tête « Titre – Section : » commun retiré). */
+    private fun stitch(a: String, b: String): String? {
+        val head = b.indexOf(" : ").takeIf { it in 1..120 && a.startsWith(b.substring(0, it + 3)) }?.let { it + 3 } ?: 0
+        val tail = b.substring(head)
+        for (k in minOf(a.length - head, tail.length) downTo STITCH_MIN) {
+            if (a.regionMatches(a.length - k, tail, 0, k)) return a + tail.substring(k)
+        }
+        return null
     }
 
     // ================================================================ exploration du contenu
@@ -754,6 +781,7 @@ class Library(private val ctx: Context, private val store: ModelStore) {
         // EmbeddingGemma 2 : avec 18 000 passages, un texte sans rapport obtient déjà ≈ 0,74–0,77 (diagnostic du 20/12)
         /** Sens assez proche : injecté si au moins la moitié des mots de la question sont dans l'extrait. */
         const val COS_STRONG = 0.78
+        private const val STITCH_MIN = 25
         /** Sens très proche : injecté même sans mot commun. */
         const val COS_ALONE = 0.84
         const val COS_WEAK = 0.70
