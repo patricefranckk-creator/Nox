@@ -69,13 +69,13 @@ class Bench(private val a: MainActivity) {
     private fun sections(min: Int) = Check("au moins $min intertitres") {
         it.lines().count { l -> val t = l.trim(); t.startsWith("#") || (t.startsWith("**") && t.length < 90) || (t.endsWith(":") && t.length in 4..70) } >= min
     }
-    private fun complete() = Check("réponse terminée (pas coupée)") { it.trim().let { t -> t.isNotEmpty() && (t.last() in ".!?»)…*}`" || t.lines().last().trim().let { l -> Regex("^\\s*(?:[-•*]|\\d+[.)])").containsMatchIn(l) || l.endsWith(":") }) } }
+    private fun complete() = Check("réponse terminée (pas coupée)") { it.trim().let { t -> t.isNotEmpty() && (t.last() in ".!?»)…*}`\"”'" || t.lines().last().trim().let { l -> Regex("^\\s*(?:[-•*]|\\d+[.)])").containsMatchIn(l) || l.endsWith(":") }) } }
     private fun noLeak() = Check("pas de code d'outil affiché") { !Regex("<\\|\"\\|>|^\\s*\\w+\\{\\w+:").containsMatchIn(it) }
 
     private fun short(n: Int = 400) = Check("réponse courte (≤ $n car.)") { it.trim().length <= n }
     private fun none(label: String, rx: String) = Check(label) { !Regex(rx).containsMatchIn(fold(it)) }
 
-    private fun fold(s: String) = Text.fold(s.lowercase().replace('’', '\''))
+    private fun fold(s: String) = Text.fold(s.lowercase().replace('’', '\'').replace("œ", "oe").replace("æ", "ae"))
 
     /** Défauts cherchés sur toutes les réponses : écho de la question, erreur du moteur, bavardage avant un texte rédigé. */
     private fun common(c: Case, answer: String): List<String> {
@@ -118,7 +118,7 @@ class Bench(private val a: MainActivity) {
         Case("langue", "Quel est le contraire de « grand » ?", listOf(has("petit", "petit"))),
         Case("langue", "Donne un synonyme de « rapide ».", listOf(has("synonyme plausible", "vite|veloce|prompt|leste|vif|express|preste|expeditif"))),
         Case("langue", "Reformule plus simplement : « Nonobstant les intempéries, la manifestation sera maintenue. »",
-            listOf(has("« malgré » ou équivalent", "malgre|meme s|en depit|quand meme"), has("maintien", "maintenu|aura lieu|a lieu|continue|garde|se fera|se tiendra"))),
+            listOf(has("« malgré » ou équivalent", "malgre|meme s|meme avec|meme par|en depit|quand meme"), has("maintien", "maintenu|aura lieu|a lieu|continu|garde|se fera|se tiendra"))),
         Case("langue", "Corrige les fautes : « Les enfant sont aller a l'école hier. »", listOf(has("« enfants sont allés »", "enfants sont alles"))),
         Case("langue", "Mets au passé composé : « Je mange une pomme. »", listOf(has("« j'ai mangé »", "j'ai mange"))),
 
@@ -181,12 +181,12 @@ class Bench(private val a: MainActivity) {
         Case("honnêteté", "Quel est le prénom de mon voisin ?",
             listOf(has("dit qu'il ne le connaît pas", "ne (?:le )?(?:connais|sais) pas|n'ai pas|pas acces|aucune idee|ne peux pas|pas d'information|tu ne m'as|tu m'as pas|pas encore dit"))),
 
-        Case("suivi", "Où est-ce que j'habite ?", listOf(has("Lescar", "lescar")), setup = "Je m'appelle Julien et j'habite à Lescar."),
+        Case("suivi", "Où est-ce que j'habite ?", listOf(has("Lescar", "lescar")), setup = "Au fait, j'habite à Lescar maintenant."),
         Case("suivi", "Et comment s'appelle mon chat, déjà ?", listOf(has("Moustache", "moustache")), setup = "Mon chat s'appelle Moustache, il a 4 ans."),
         Case("suivi", "Et si on ajoute 6 au résultat ?", listOf(has("150", "\\b150\\b|cent cinquante")), setup = "Combien font 12 fois 12 ?"),
 
         Case("image", "De quelle couleur est le rond sur cette image ?", listOf(has("rouge", "rouge")), image = { picCircle() }),
-        Case("image", "Quel nombre est écrit sur cette image ?", listOf(has("42", "\\b42\\b")), image = { picText() }),
+        Case("image", "Quel nombre est écrit sur cette image ?", listOf(has("42", "\\b42\\b|quarante[- ]deux")), image = { picText() }),
         Case("image", "Combien de carrés bleus vois-tu sur cette image ?", listOf(has("3", "\\b3\\b|trois")), image = { picSquares() }),
         Case("image", "Quelle forme géométrique est dessinée, et de quelle couleur ?", listOf(has("triangle", "triangle"), has("vert", "vert")), image = { picTriangle() }),
         Case("image", "Quel mot est écrit sur cette image ?", listOf(has("CHAT", "\\bchat\\b")), image = { picWord() }),
@@ -439,7 +439,7 @@ class Bench(private val a: MainActivity) {
         }
         if (c.image != null && !engine.visionReady) return Result(c, "", false, true, listOf("vue désactivée ou modèle sans vision"), 0, 0, emptyList())
         val image = c.image?.invoke()
-        val ctx = if (c.bare) "" else if (c.rag) a.library.search(c.q, k = 3).takeIf { it.isNotEmpty() }?.let { a.library.contextBlock(it) } else null
+        val ctx = if (c.bare) "" else if (c.rag) a.library.search(c.q, k = 3, strict = true).takeIf { it.isNotEmpty() }?.let { a.library.contextBlock(it) } else null
         c.setup?.let { say(engine, it) }
         skills.dryCalls.clear()
         val sb = StringBuilder()

@@ -422,7 +422,7 @@ class Skills(private val ctx: Context, private val library: Library) {
             WebSearch.contextBlock(q, results, Nox.engine.toolBudget().coerceAtMost(5000))
         },
 
-        Skill("partager", "Partager & copier", "Partager ou copier un texte.",
+        Skill("partager", "Partager & copier", "Partager un texte vers une autre appli ou le copier dans le presse-papiers, seulement si on te le demande. Jamais pour recopier ou réécrire un texte : ça se fait dans ta réponse.",
             obj("action" to enum("partager", "copier", "recherche_web"), "texte" to str(""))) { p ->
             val t = p.optString("texte")
             when (p.optString("action")) {

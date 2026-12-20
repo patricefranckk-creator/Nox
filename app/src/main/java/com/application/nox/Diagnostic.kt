@@ -447,7 +447,7 @@ class Diagnostic(private val a: MainActivity) {
     private fun library(c: Check) {
         val lib = Nox.library
         c.line(lib.stats())
-        c.line("Recherche sémantique : ${oui(lib.semantic)} · dimension des vecteurs : ${lib.vectorSize()} · copie compacte en mémoire ${lib.vectorMemory() / 1_048_576} Mo")
+        c.line("Recherche sémantique : ${oui(lib.semantic)} · dimension des vecteurs : ${lib.vectorSize()} · copie compacte en mémoire ${lib.vectorMemory() / 1024} Ko")
         lib.kindCounts().forEach { (k, n) -> c.line("  ${k.emoji} ${k.label} : $n source(s)") }
         val srcs = lib.sources()
         c.line("${srcs.size} sources au total")

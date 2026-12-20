@@ -5,8 +5,9 @@ import org.json.JSONObject
 /**
  * Commandes courantes reconnues sans le modèle : minuteur, alarme, rappel, lampe, volume, sonnerie,
  * ne pas déranger, luminosité, rotation, boutons système (retour, accueil, capture…), état du téléphone,
- * ouvrir une appli ou une page des réglages, listes, calcul, musique. Exécution immédiate et fiable par les mêmes
- * outils que Gemma ; tout ce qui est ambigu ou en plusieurs étapes (« ouvre WhatsApp et écris à… »)
+ * ouvrir une appli ou une page des réglages, listes, calcul, musique, SMS et appel (préparés, jamais
+ * envoyés seuls : l'utilisateur valide dans l'appli), agenda (lire, préparer un rendez-vous), itinéraire.
+ * Exécution immédiate et fiable par les mêmes outils que Gemma ; tout ce qui est ambigu ou en plusieurs étapes (« ouvre WhatsApp et écris à… »)
  * reste pour le modèle.
  */
 object Commands {
@@ -95,13 +96,19 @@ object Commands {
         val f0 = Text.fold(original).replace('’', '\'').replace(Regex("\\s+"), " ")
         val pre = POLITE.find(f0)?.value?.length ?: 0
         val f = TAIL.replace(f0.substring(pre), "").trim()
-        if (f.isEmpty() || f.length > 120) return null
+        if (f.isEmpty() || f.length > 200) return null
         // Texte d'origine (accents, majuscules) aligné sur la version normalisée
         val orig = original.replace('’', '\'').replace(Regex("\\s+"), " ").let { o ->
             if (o.length == f0.length) o.substring(pre, (pre + f.length).coerceAtMost(o.length)) else f
         }
         fun keep(range: IntRange) = orig.substring(range.first, (range.last + 1).coerceAtMost(orig.length)).trim()
 
+        sms(f, ::keep)?.let { return it }
+        call(f, ::keep)?.let { return it }
+        agendaRead(f)?.let { return it }
+        agendaAdd(f, ::keep)?.let { return it }
+        route(f, ::keep)?.let { return it }
+        if (f.length > 120) return null
         timer(f)?.let { return it }
         alarm(f)?.let { return it }
         reminder(f, ::keep)?.let { return it }
@@ -236,7 +243,120 @@ object Commands {
 
     private val LIST_NAME = "(?:la |ma |sur la |sur ma |dans la |dans ma )?liste(?: (?:de |des |d'|du ))?([\\w' -]{2,30})?"
 
+    private val OTHER_APPS = Regex("\\b(?:whatsapp|telegram|messenger|signal|instagram|snapchat|mail|e-mail|email|courriel|gmail)\\b")
+
+    /** « Envoie un SMS à Paul pour lui dire que j'arrive en retard » : le SMS est préparé, l'utilisateur l'envoie. */
+    private fun sms(f: String, keep: (IntRange) -> String): Call? {
+        if (OTHER_APPS.containsMatchIn(f)) return null
+        val m = Regex("^(?:envoie|envoyer|ecris|ecrire|fais|faire)(?:-lui)?\\s+(?:un |une )?(?:sms|texto|message|petit message|mot)\\s+a\\s+(.+?)" +
+            "(?:\\s+(?:pour lui dire|pour lui ecrire|pour lui annoncer|pour lui demander|pour dire|disant|qui dit)\\s+(.+)|\\s*:\\s*(.+))?$").find(f) ?: return null
+        val who = keep(m.groups[1]!!.range)
+        if (who.split(' ').size > 4 || MULTI.containsMatchIn(Text.fold(who))) return null
+        val body = (m.groups[2] ?: m.groups[3])?.let { keep(it.range) }.orEmpty()
+            .replace(Regex("^(?:que |qu')", RegexOption.IGNORE_CASE), "").trim()
+            .let { b -> if (b.isEmpty()) b else b.replaceFirstChar { it.uppercase() } }
+        val args = JSONObject().put("mode", "sms").put("destinataire", who)
+        if (body.isNotEmpty()) args.put("message", body)
+        return Call("contacter", args, "SMS")
+    }
+
+    /** « Appelle maman » : le numéro est composé, l'utilisateur appuie sur appeler. */
+    private fun call(f: String, keep: (IntRange) -> String): Call? {
+        val m = Regex("^(?:appelle|appeler|telephone a|passe un coup de fil a|compose le numero de|fais le numero de)\\s+(.+)$").find(f) ?: return null
+        val who = m.groups[1]!!
+        if (OTHER_APPS.containsMatchIn(who.value) || MULTI.containsMatchIn(who.value) || who.value.split(' ').size > 4) return null
+        if (Regex("\\b(?:demain|plus tard|ce soir|dans|a \\d|vers)\\b").containsMatchIn(who.value)) return null
+        return Call("contacter", JSONObject().put("mode", "appel").put("destinataire", keep(who.range)), "appel")
+    }
+
+    private val WEEKDAYS = listOf("lundi", "mardi", "mercredi", "jeudi", "vendredi", "samedi", "dimanche")
+    private val MONTHS = listOf("janvier", "fevrier", "mars", "avril", "mai", "juin", "juillet", "aout", "septembre", "octobre", "novembre", "decembre")
+
+    /** « Quels sont mes rendez-vous de demain ? », « qu'est-ce que j'ai de prévu aujourd'hui ? » */
+    private fun agendaRead(f: String): Call? {
+        val m = Regex("^(?:quels sont |c'est quoi |qu'est-ce que j'ai comme |lis(?:-moi)? |donne(?:-moi)? |montre(?:-moi)? |dis-moi )?(?:mes |les )?" +
+            "(?:rendez-vous|rdv|evenements)(?: (?:de |d'|pour |du )?(aujourd'hui|demain|cette semaine|la semaine|la journee))?$").find(f)
+            ?: Regex("^(?:qu'est-ce que j'ai|qu'ai-je|j'ai quoi|quel est mon programme)(?: de prevu| au programme| dans mon agenda)? (?:pour )?(aujourd'hui|demain|cette semaine)$").find(f)
+            ?: return null
+        val days = when (m.groupValues[1]) { "demain" -> 2; "cette semaine", "la semaine" -> 7; else -> 1 }
+        return Call("agenda", JSONObject().put("action", "lire").put("jours", days), "agenda")
+    }
+
+    /** « Ajoute un rendez-vous chez le dentiste demain à 14 h » : l'agenda s'ouvre, prêt à valider. */
+    private fun agendaAdd(f: String, keep: (IntRange) -> String): Call? {
+        val m = Regex("^(?:ajoute|rajoute|mets|note|cree|programme|enregistre|inscris|prends)(?:-moi)?\\s+(?:un |une )?(rendez-vous|rdv|evenement)\\b\\s*(.*)$").find(f) ?: return null
+        val body = m.groups[2]?.value.orEmpty()
+        val date = dateOf(body)
+        val clock = if (Regex("\\b\\d{1,2}\\s*(?:h|heures?|:)|\\b(?:midi|minuit)\\b").containsMatchIn(body)) clockOf(body) else null
+        if (date == null && clock == null) return null
+        val day = date ?: java.util.Calendar.getInstance()
+        val args = JSONObject().put("action", "ajouter")
+            .put("date", String.format(java.util.Locale.ROOT, "%04d-%02d-%02d", day.get(java.util.Calendar.YEAR), day.get(java.util.Calendar.MONTH) + 1, day.get(java.util.Calendar.DAY_OF_MONTH)))
+        clock?.let { (h, min) ->
+            val hour = if (Regex("\\b(?:du soir|ce soir|de l'apres-midi)\\b").containsMatchIn(body) && h in 1..11) h + 12 else h
+            args.put("heure", String.format(java.util.Locale.ROOT, "%02d:%02d", hour, min))
+        }
+        val rest = m.groups[2]?.let { keep(it.range) }.orEmpty()
+            .replace(Regex("\\s*(?:dans|sur) (?:mon |l'|le )?(?:agenda|calendrier)", RegexOption.IGNORE_CASE), "")
+            .replace(Regex("\\s*(?:aujourd'hui|apr[eè]s-demain|demain|(?:ce |cette )?(?:lundi|mardi|mercredi|jeudi|vendredi|samedi|dimanche)(?: prochain)?" +
+                "|le \\d{1,2}(?:er)?(?: (?:janvier|f[ée]vrier|mars|avril|mai|juin|juillet|ao[uû]t|septembre|octobre|novembre|d[ée]cembre))?)", RegexOption.IGNORE_CASE), "")
+            .replace(Regex("\\s*(?:[aà] |vers |pour )?(?:\\d{1,2}\\s*(?:h|heures?|:)\\s*(?:\\d{2})?|midi|minuit)(?:\\s*(?:du soir|du matin|de l'apr[eè]s-midi))?", RegexOption.IGNORE_CASE), "")
+            .trim(' ', ',', '.')
+        val kind = if (m.groupValues[1] == "evenement") "Événement" else "Rendez-vous"
+        return Call("agenda", args.put("titre", if (rest.isEmpty()) kind else "$kind $rest"), "agenda")
+    }
+
+    /** « demain », « après-demain », « lundi », « le 14 mars » → jour visé (le prochain s'il est passé). */
+    private fun dateOf(body: String): java.util.Calendar? {
+        val c = java.util.Calendar.getInstance()
+        when {
+            Regex("\\bapres-demain\\b").containsMatchIn(body) -> { c.add(java.util.Calendar.DAY_OF_MONTH, 2); return c }
+            Regex("\\bdemain\\b").containsMatchIn(body) -> { c.add(java.util.Calendar.DAY_OF_MONTH, 1); return c }
+            Regex("\\baujourd'hui\\b").containsMatchIn(body) -> return c
+        }
+        Regex("\\b(${WEEKDAYS.joinToString("|")})\\b").find(body)?.let { w ->
+            val target = (WEEKDAYS.indexOf(w.groupValues[1]) + 1) % 7 + 1
+            var add = (target - c.get(java.util.Calendar.DAY_OF_WEEK) + 7) % 7
+            if (add == 0) add = 7
+            c.add(java.util.Calendar.DAY_OF_MONTH, add)
+            return c
+        }
+        Regex("\\ble (\\d{1,2})(?:er)?(?: (${MONTHS.joinToString("|")}))?\\b").find(body)?.let { d ->
+            val day = d.groupValues[1].toInt().takeIf { it in 1..31 } ?: return null
+            val month = MONTHS.indexOf(d.groupValues[2])
+            val today = java.util.Calendar.getInstance()
+            if (month >= 0) c.set(java.util.Calendar.MONTH, month)
+            c.set(java.util.Calendar.DAY_OF_MONTH, minOf(day, c.getActualMaximum(java.util.Calendar.DAY_OF_MONTH)))
+            if (c.before(today) && c.get(java.util.Calendar.DAY_OF_YEAR) != today.get(java.util.Calendar.DAY_OF_YEAR)) {
+                c.add(if (month >= 0) java.util.Calendar.YEAR else java.util.Calendar.MONTH, 1)
+            }
+            return c
+        }
+        return null
+    }
+
+    private val MODES = mapOf("en voiture" to "voiture", "a pied" to "pied", "en velo" to "velo", "a velo" to "velo")
+
+    /** « Comment aller à la gare de Pau en voiture ? », « emmène-moi chez Paul » : la navigation s'ouvre. */
+    private fun route(f: String, keep: (IntRange) -> String): Call? {
+        val modeRx = "(?:\\s+(en voiture|a pied|en velo|a velo|en transports?(?: en commun)?|en bus|en train|en metro|en tram))?"
+        val m = Regex("^(?:comment (?:aller|me rendre|on va|je vais|est-ce que je vais)|(?:montre|donne|indique)[- ]moi (?:la route|le chemin)(?: pour aller)?)\\s+" +
+            "(?:a la |a l'|aux |au |a |chez |vers |jusqu'a |jusqu'au )(.+?)$modeRx$").find(f)
+            ?: Regex("^(?:(?:emmene|guide|conduis|amene)[- ]moi|itineraire(?: pour aller)?|(?:lance |mets |demarre )?(?:le gps|la navigation|le guidage)(?: vers| pour| jusqu'a)?)\\s+" +
+                "(?:a la |a l'|aux |au |a |chez |vers |pour |jusqu'a |jusqu'au )?(.+?)$modeRx$").find(f)
+            ?: return null
+        val dest = m.groups[1]!!
+        if (dest.value.split(' ').size > 8 || MULTI.containsMatchIn(dest.value.replace(Regex("\\bet\\b"), ""))) return null
+        val how = m.groupValues[2]
+        val mode = MODES[how] ?: if (how.isEmpty()) "voiture" else "transports"
+        return Call("itineraire", JSONObject().put("destination", keep(dest.range)).put("mode", mode), "itinéraire")
+    }
+
     private fun lists(f: String, keep: (IntRange) -> String): Call? {
+        Regex("^(?:note|ajoute|rajoute|mets|ecris|inscris)\\s+(?:a|sur|dans)\\s+$LIST_NAME\\s*:\\s*(.+)$").find(f)?.let { m ->
+            val list = m.groups[1]?.value?.trim().orEmpty().ifEmpty { "courses" }
+            return Call("notes", JSONObject().put("action", "ajouter").put("liste", list).put("texte", items(keep(m.groups[2]!!.range))), "liste")
+        }
         Regex("^(?:ajoute|ajouter|rajoute|rajouter|mets|mettre|note|noter)\\s+(.+?)\\s+(?:a|sur|dans)\\s+$LIST_NAME$").find(f)?.let { m ->
             val item = m.groups[1]!!.range
             val list = m.groups[2]?.value?.trim().orEmpty().ifEmpty { "courses" }

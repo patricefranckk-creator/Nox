@@ -147,14 +147,27 @@ class LlmEngine(
             NoxLog.d("MOTEUR", "Cascade prévue : " + attempts.joinToString(" → ") { "${it.kind}${if (it.mtp) "+MTP" else ""}${if (it.audio) "+A" else ""}${if (it.vision) "+V" else ""}/${it.ctx}" })
             var lastErr: Throwable? = null
             val bad = prefs.gpuBad
+            val damagedKey = GPU_DAMAGES + file.name
             for ((idx, a) in attempts.withIndex()) {
                 val key = a.key()
+                if (a.kind == "GPU" && damagedKey in bad) { NoxLog.i("MOTEUR", "Essai ${idx + 1} sauté : le GPU abîme le texte de ce modèle"); continue }
                 if (a.kind == "GPU" && key in bad) { NoxLog.i("MOTEUR", "Essai ${idx + 1} sauté : $key a déjà fait planter le pilote GPU"); continue }
                 if (a.kind == "GPU") prefs.gpuPending = key
                 post { onStatus("Démarrage ${a.kind}${if (a.mtp) " + turbo" else ""}${if (a.audio) " + oreille" else ""}${if (a.vision) " + vue" else ""}…") }
                 val t0 = System.currentTimeMillis()
                 try {
-                    engine = createEngine(path, a)
+                    val e = createEngine(path, a)
+                    if (a.kind == "GPU") {
+                        post { onStatus("Vérification du GPU…") }
+                        if (!faithful(e)) {
+                            try { e.close() } catch (_: Throwable) {}
+                            prefs.gpuBad = prefs.gpuBad + damagedKey
+                            NoxLog.w("MOTEUR", "GPU abîme le texte → CPU (choix gardé pour ${file.name} ; repasser sur GPU dans les réglages pour réessayer)")
+                            post { onStatus("Le GPU abîme le texte : passage sur CPU…") }
+                            continue
+                        }
+                    }
+                    engine = e
                     ctxTokens = a.ctx
                     audioReady = a.audio
                     visionReady = a.vision
@@ -189,6 +202,44 @@ class LlmEngine(
                 closeInternal()
                 post { onResult(false, "Erreur conversation : ${t.message}") }
             }
+        }
+    }
+
+    /**
+     * Banc du 15/12 : Gemma 4 E2B sur le GPU de certaines puces double ou change des chiffres et se trompe
+     * de faits (54/75 contre 59/75 sur CPU). Juste après le chargement GPU, le modèle recopie une phrase
+     * pleine de chiffres sans hasard ; une seule erreur suffit à repasser sur CPU.
+     */
+    private fun faithful(e: Engine): Boolean {
+        val t = NoxLog.chrono()
+        var conv: Conversation? = null
+        return try {
+            conv = e.createConversation(ConversationConfig(
+                samplerConfig = SamplerConfig(topK = 1, topP = 1.0, temperature = 0.0),
+                extraContext = mapOf("enable_thinking" to false),
+            ))
+            val sb = StringBuilder()
+            val latch = java.util.concurrent.CountDownLatch(1)
+            conv.sendMessageAsync(Message.user(Contents.of(Content.Text("Recopie exactement cette phrase, sans rien ajouter : $FIDELITY_TEXT"))), object : MessageCallback {
+                override fun onMessage(message: Message) { sb.append(message.toString()) }
+                override fun onDone() { latch.countDown() }
+                override fun onError(throwable: Throwable) { latch.countDown() }
+            })
+            if (!latch.await(FIDELITY_TIMEOUT_S, java.util.concurrent.TimeUnit.SECONDS)) {
+                try { conv.cancelProcess() } catch (_: Throwable) {}
+                NoxLog.w("MOTEUR", "Vérification GPU sans réponse en ${t.ms()} ms : GPU gardé")
+                return true
+            }
+            val got = sb.toString().replace('\u202f', ' ').replace('\u00a0', ' ').trim()
+            val digits = { x: String -> x.filter { it.isDigit() } }
+            val ok = digits(got) == digits(FIDELITY_TEXT)
+            NoxLog.i("MOTEUR", "Vérification GPU (${t.ms()} ms) : « ${got.take(100)} » → ${if (ok) "fidèle" else "abîmée"}")
+            ok
+        } catch (x: Throwable) {
+            NoxLog.w("MOTEUR", "Vérification GPU impossible : GPU gardé", x)
+            true
+        } finally {
+            try { conv?.close() } catch (_: Throwable) {}
         }
     }
 
@@ -280,6 +331,7 @@ class LlmEngine(
             .append("Un texte rédigé s'affiche à l'écran : là, le markdown est permis (intertitres ##, listes à tirets, gras) quand on demande ")
             .append("des intertitres, des points, des étapes ou une liste. Respecte exactement le nombre d'éléments, de paragraphes ou de mots demandé, ")
             .append("et termine toujours le texte. ")
+            .append("Du code se met toujours dans un bloc ``` avec le nom du langage. Un texte à recopier se recopie dans ta réponse, mot pour mot. ")
             .append("Pour une énigme ou un raisonnement, réfléchis brièvement puis donne la réponse.")
         if (withSkills) {
             // Banc du 01/12 : « tout passe par l'outil » faisait chercher « Les Misérables » dans les fiches et calculer la Bastille
@@ -958,6 +1010,10 @@ class LlmEngine(
         const val CHARS_PER_TOKEN = 3.6
         /** Part de la mémoire de travail qu'on s'autorise à remplir (l'estimation caractères→jetons est approximative). */
         private const val USABLE = 0.78
+        /** Marque, dans les configurations GPU écartées, un modèle dont le GPU abîme le texte. */
+        private const val GPU_DAMAGES = "texte abîmé:"
+        private const val FIDELITY_TEXT = "Le colis 4817 arrive le 23/12 à 16 h 45, code 30 571."
+        private const val FIDELITY_TIMEOUT_S = 25L
         /** Place gardée pour la réponse (≈ 350 jetons). */
         private const val ANSWER_RESERVE = 1300
         /** Au-delà de ce volume d'extraits, la conversation est allégée après la réponse. */
