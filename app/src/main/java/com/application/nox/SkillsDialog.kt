@@ -52,7 +52,8 @@ class SkillsDialog(private val a: MainActivity) {
                         prog.dismiss()
                         if (r == null) a.toast("Import Freekipedia impossible : $err")
                         else NoxDialog.Builder(a).setTitle("Freekipedia intégré")
-                            .setMessage("${r.fiches} fiches (${r.nouvelles} nouvelles, ${r.maj} remplacées)\n${r.passages} passages ajoutés à la bibliothèque\n${r.info}\n\n" +
+                            .setMessage("${r.fiches} fiches (${r.nouvelles} nouvelles, ${r.maj} remplacées)\n${r.passages} passages ajoutés à la bibliothèque\n" +
+                                (if (r.ignorees > 0) "${r.ignorees} petites fiches Wikidata / Wiktionnaire ignorées (moins de 200 caractères)\n" else "") + "${r.info}\n\n" +
                                 when {
                                     r.vecteurs >= r.passages && r.passages > 0 -> "✓ Les ${r.vecteurs} vecteurs EmbeddingGemma 2 calculés par Freekipedia ont été repris tels quels : rien à recalculer." +
                                         if (a.library.semantic) "" else "\nInstalle EmbeddingGemma 2 (◉) pour que Nox s'en serve (recherche par le sens)."
@@ -175,9 +176,20 @@ class SkillsDialog(private val a: MainActivity) {
             background = Ui.ripple(Ui.rounded(Ui.CARD, a.dp(12).toFloat(), 0x22FFFFFF, a.dp(1)))
             layoutParams = LinearLayout.LayoutParams(-1, -2).apply { topMargin = a.dp(8) }
             setOnClickListener {
-                val items = if (fkFiches > 0) arrayOf("Importer une mise à jour (.db)", "Retirer toutes les fiches Freekipedia") else arrayOf("Importer une mise à jour (.db)")
+                val items = if (fkFiches > 0) arrayOf("Importer une mise à jour (.db)", "Retirer les petites fiches Wikidata / Wiktionnaire", "Retirer toutes les fiches Freekipedia")
+                    else arrayOf("Importer une mise à jour (.db)")
                 NoxDialog.Builder(a).setTitle("Freekipedia").setItems(items) { _, w ->
-                    if (w == 0) pickFreekipedia(a) else a.library.removeFreekipedia { render() }
+                    when (w) {
+                        0 -> pickFreekipedia(a)
+                        1 -> {
+                            val n = a.library.tinyFreekipedia().size
+                            if (n == 0) a.toast("Aucune petite fiche Wikidata / Wiktionnaire")
+                            else NoxDialog.Builder(a).setMessage("Retirer $n fiche(s) Wikidata / Wiktionnaire de moins de 200 caractères ? Elles brouillent la recherche sans rien apprendre à Nox.")
+                                .setPositiveButton("Retirer") { _, _ -> a.library.removeTinyFreekipedia { k -> a.toast("$k petite(s) fiche(s) retirée(s)"); render() } }
+                                .setNegativeButton("Annuler", null).show()
+                        }
+                        else -> a.library.removeFreekipedia { render() }
+                    }
                 }.show()
             }
         })

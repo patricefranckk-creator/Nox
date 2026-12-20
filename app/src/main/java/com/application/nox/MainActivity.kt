@@ -1000,7 +1000,9 @@ class MainActivity : Activity(), VoiceIn.Listener, VoiceOut.Listener, AudioCaptu
                                 engine.send(text, prior, l, hint = Intents.toolHint(text), rag = false)
                             } else {
                                 view.setSources(hits.map { it.chunk.title }.distinct())
-                                engine.send(text, prior, l, null, library.contextBlock(hits), hits.map { it.chunk.title })
+                                // GGUF : chaque fiche réduite à son passage le plus utile (lecture lente sur processeur)
+                                val block = if (engine.gguf) library.contextBlock(hits, 1400, focus = q, perHit = 420) else library.contextBlock(hits)
+                                engine.send(text, prior, l, null, block, hits.map { it.chunk.title })
                             }
                             refreshAction()
                         }

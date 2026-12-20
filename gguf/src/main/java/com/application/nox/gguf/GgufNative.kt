@@ -52,6 +52,8 @@ object GgufNative {
     external fun nativeAbort()
     /** Vitesse avec [nThreads] fils : [lecture, écriture] en jetons/s, ou null. Vide la mémoire de travail. */
     external fun nativeBench(nThreads: Int): FloatArray?
-    /** Fils pour écrire ([gen]) et pour lire ([batch]). */
-    external fun nativeSetThreads(gen: Int, batch: Int)
+    /** Fils pour écrire ([gen]) et pour lire ([batch]). true : réserves de fils fixées sur les cœurs rapides. */
+    external fun nativeSetThreads(gen: Int, batch: Int): Boolean
+    /** Numéros des cœurs rapides, à donner avant [nativeLoad]. */
+    external fun nativeSetFastCores(cores: IntArray)
 }

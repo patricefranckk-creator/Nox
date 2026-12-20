@@ -172,7 +172,7 @@ class LibraryExplorer(private val a: MainActivity) {
 
         extracts.take(MAX_EXTRACTS).forEachIndexed { i, c ->
             box.addView(a.text("EXTRAIT ${i + 1}/${extracts.size} · ${c.text.length} car. · " +
-                if (c.vec != null) "✓ vectorisé" else "en attente de vecteur", 11f, if (c.vec != null) Ui.GREEN else Ui.AMBER, bold = true)
+                if (c.hasVec) "✓ vectorisé" else "en attente de vecteur", 11f, if (c.hasVec) Ui.GREEN else Ui.AMBER, bold = true)
                 .apply { letterSpacing = 0.06f; setPadding(a.dp(4), a.dp(14), 0, a.dp(4)) })
             box.addView(a.text(c.text, 14.5f, Ui.TEXT).apply {
                 setTextIsSelectable(true)

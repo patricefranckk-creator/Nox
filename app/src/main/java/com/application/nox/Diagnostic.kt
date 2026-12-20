@@ -290,6 +290,7 @@ class Diagnostic(private val a: MainActivity) {
         val prompts = listOf(
             "Réponds en une seule phrase courte : quelle est la capitale de la France ?" to listOf("paris"),
             "Réponds uniquement par le résultat : combien font 7 fois 8 ?" to listOf("56"),
+            "Explique en trois phrases pourquoi le ciel est bleu." to listOf("lumi", "soleil", "diffus", "bleu"),
         )
         var passed = 0
         val tps = ArrayList<Double>()
@@ -316,7 +317,7 @@ class Diagnostic(private val a: MainActivity) {
             c.line("Q : $q")
             c.line("R : ${answer.take(300).ifBlank { "(vide)" }}")
             c.line("   1er mot ${ttft} ms · total ${total} ms · ${answer.length} caractères · $statsLine")
-            NoxLog.lastTurn()?.let { t -> tps += t.tps; c.line("   mesure moteur : ${t.tokens} jetons · ${"%.1f".format(Locale.FRANCE, t.tps)} tok/s · contexte ${t.ctxPct} %") }
+            NoxLog.lastTurn()?.let { t -> if (t.tokens >= 20) tps += t.tps; c.line("   mesure moteur : ${t.tokens} jetons · ${"%.1f".format(Locale.FRANCE, t.tps)} tok/s · contexte ${t.ctxPct} %") }
             if (ttft >= 0) ttfts += ttft
             when {
                 !done -> { c.fail("Pas de réponse en 2 minutes"); main.post { en.stop() } }
@@ -330,6 +331,7 @@ class Diagnostic(private val a: MainActivity) {
         c.line("Les questions de test restent dans le contexte du modèle (pas dans ton fil) : « Nouvelle conversation » repart de zéro.")
         val medTtft = ttfts.sorted().getOrNull(ttfts.size / 2) ?: -1
         if (medTtft > 6000) c.warn("Plus de 6 s avant le premier mot")
+        // vitesse d'écriture mesurée seulement sur les réponses assez longues (« 56. » ne veut rien dire)
         val avgTps = if (tps.isEmpty()) 0.0 else tps.average()
         if (avgTps in 0.1..4.0) c.warn("Vitesse faible (< 4 tok/s)")
         c.summary = "$passed/${prompts.size} réponses justes · 1er mot ${medTtft} ms · ${"%.1f".format(Locale.FRANCE, avgTps)} tok/s"
@@ -445,7 +447,7 @@ class Diagnostic(private val a: MainActivity) {
     private fun library(c: Check) {
         val lib = Nox.library
         c.line(lib.stats())
-        c.line("Recherche sémantique : ${oui(lib.semantic)} · dimension des vecteurs : ${lib.vectorSize()}")
+        c.line("Recherche sémantique : ${oui(lib.semantic)} · dimension des vecteurs : ${lib.vectorSize()} · copie compacte en mémoire ${lib.vectorMemory() / 1_048_576} Mo")
         lib.kindCounts().forEach { (k, n) -> c.line("  ${k.emoji} ${k.label} : $n source(s)") }
         val srcs = lib.sources()
         c.line("${srcs.size} sources au total")
@@ -523,7 +525,7 @@ class Diagnostic(private val a: MainActivity) {
         }
         val n = cases.size
         if (goodCos.isNotEmpty()) c.line("Cosinus des bonnes fiches : min ${"%.3f".format(Locale.ROOT, goodCos.min())} · moyenne ${"%.3f".format(Locale.ROOT, goodCos.average())}")
-        c.line("Seuils : injection cos ≥ ${Library.COS_STRONG} · réponse directe cos ≥ ${Router.COS_DIRECT}")
+        c.line("Seuils : injection cos ≥ ${Library.COS_ALONE}, ou cos ≥ ${Library.COS_STRONG} avec la moitié des mots retrouvés · réponse directe cos ≥ ${Router.COS_DIRECT}")
         if (found * 100 / n < 70) c.warn("Les bonnes fiches ne remontent pas assez souvent ($found/$n)")
         if (injected * 100 / n < 50) c.warn("Seuil d'injection trop haut : $injected/$n bonnes fiches injectées")
         c.summary = "trouvées $found/$n · injectées $injected/$n · réponses directes $direct/$n"
@@ -531,7 +533,7 @@ class Diagnostic(private val a: MainActivity) {
 
     private fun ragNoise(c: Check) {
         val lib = Nox.library
-        val queries = listOf("recette de la pâte à crêpes", "résultats du match de rugby", "histoire de France", "la ville de Pau",
+        val queries = listOf("recette de la pâte à crêpes", "résultats du match de rugby", "réparer une fuite de robinet", "la ville de Pau",
             "l'autisme chez l'enfant", "programmer en Kotlin", "le prix de l'essence", "les impôts sur le revenu")
         var leaks = 0
         val noise = ArrayList<Double>()
@@ -633,10 +635,15 @@ class Diagnostic(private val a: MainActivity) {
         var missing = 0
         perms.forEachIndexed { i, p ->
             // la superposition ne s'accorde pas comme les autres : elle se règle dans « Afficher par-dessus les autres applis »
-            val granted = if (p == android.Manifest.permission.SYSTEM_ALERT_WINDOW) Settings.canDrawOverlays(a)
-                else ((info.requestedPermissionsFlags?.getOrNull(i) ?: 0) and PackageInfo.REQUESTED_PERMISSION_GRANTED) != 0
-            if (!granted) missing++
-            c.line("${if (granted) "✓" else "✗"} ${p.removePrefix("android.permission.")}")
+            val granted = when (p) {
+                android.Manifest.permission.SYSTEM_ALERT_WINDOW -> Settings.canDrawOverlays(a)
+                android.Manifest.permission.WRITE_SETTINGS -> Settings.System.canWrite(a)
+                else -> ((info.requestedPermissionsFlags?.getOrNull(i) ?: 0) and PackageInfo.REQUESTED_PERMISSION_GRANTED) != 0
+            }
+            // modifier les paramètres système est facultatif : demandé seulement quand une commande en a besoin
+            val optional = p == android.Manifest.permission.WRITE_SETTINGS
+            if (!granted && !optional) missing++
+            c.line("${if (granted) "✓" else if (optional) "·" else "✗"} ${p.removePrefix("android.permission.")}${if (!granted && optional) " (facultatif, demandé au besoin)" else ""}")
         }
         val alarms = a.getSystemService(android.app.AlarmManager::class.java).canScheduleExactAlarms()
         c.line("Alarmes exactes (rappels) : ${oui(alarms)}")
@@ -732,7 +739,7 @@ class Diagnostic(private val a: MainActivity) {
         val tips = ArrayList<String>()
         val en = Nox.engine
         if (Nox.store.embedFile() == null) tips += "Installer EmbeddingGemma (Menu › Modèles) : la recherche dans les fiches comprendrait le sens, pas seulement les mots."
-        if (en.ready && en.backendLabel.contains("CPU", true)) tips += "Passer le moteur en GPU dans les réglages : réponses nettement plus rapides."
+        if (en.ready && !en.gguf && en.backendLabel.contains("CPU", true)) tips += "Passer le moteur en GPU dans les réglages : réponses nettement plus rapides."
         val counts = journalCounts()
         if ((counts["mémoire de travail pleine"] ?: 0) > 0) tips += "La mémoire de travail se remplit : touche « Nouvelle conversation » plus souvent, ou augmente le contexte si la RAM le permet."
         if ((counts["appels d'outil écrits en texte"] ?: 0) + (counts["appels d'outil mal formés rattrapés"] ?: 0) > 2)

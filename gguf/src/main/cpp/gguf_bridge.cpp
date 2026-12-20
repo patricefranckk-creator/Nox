@@ -20,6 +20,7 @@
 #include "sampling.h"
 #include "llama.h"
 #include "ggml-backend.h"
+#include "ggml-cpu.h"
 
 #define LOG_TAG "nox-gguf"
 #define LOGi(...) __android_log_print(ANDROID_LOG_INFO, LOG_TAG, __VA_ARGS__)
@@ -40,6 +41,12 @@ std::vector<llama_token> g_cached;   // exactement ce que contient le cache KV (
 int g_reused = 0;
 // Demande d'arrêt : llama.cpp la consulte entre deux blocs de calcul, même pendant la lecture du texte.
 std::atomic<bool> g_abort{false};
+
+// Réserves de fils persistantes, fixées sur les cœurs rapides : sans elles, ggml recrée ses fils à chaque
+// calcul et Android peut les poser sur les petits cœurs.
+ggml_threadpool *g_pool = nullptr;        // écriture (un jeton à la fois)
+ggml_threadpool *g_pool_batch = nullptr;  // lecture (blocs)
+std::vector<int> g_fast_cores;
 
 common_sampler *g_sampler = nullptr;
 llama_pos g_pos = 0;
@@ -91,6 +98,53 @@ bool valid_utf8(const std::string &s) {
     return true;
 }
 
+void free_pools() {
+    if (g_ctx) llama_detach_threadpool(g_ctx);
+    auto *dev = ggml_backend_dev_by_type(GGML_BACKEND_DEVICE_TYPE_CPU);
+    auto *reg = dev ? ggml_backend_dev_backend_reg(dev) : nullptr;
+    auto *free_fn = reg ? (decltype(ggml_threadpool_free) *) ggml_backend_reg_get_proc_address(reg, "ggml_threadpool_free") : nullptr;
+    if (free_fn) {
+        if (g_pool_batch) free_fn(g_pool_batch);
+        if (g_pool) free_fn(g_pool);
+    }
+    g_pool = nullptr;
+    g_pool_batch = nullptr;
+}
+
+ggml_threadpool_params pool_params(int n) {
+    ggml_threadpool_params p = ggml_threadpool_params_default(n);
+    // cœurs rapides seulement si le nombre de fils y tient ; sinon Android répartit librement
+    if (n <= (int) g_fast_cores.size()) for (int c : g_fast_cores) if (c >= 0 && c < GGML_MAX_N_THREADS) p.cpumask[c] = true;
+    p.strict_cpu = false;
+    p.prio = GGML_SCHED_PRIO_NORMAL;
+    return p;
+}
+
+// [gen] fils pour écrire, [batch] pour lire, chacun dans sa réserve. false : réserves indisponibles,
+// llama.cpp garde alors ses fils jetables.
+bool use_threads(int gen, int batch) {
+    gen = std::max(1, gen);
+    batch = std::max(1, batch);
+    if (!g_ctx) return false;
+    free_pools();
+    llama_set_n_threads(g_ctx, gen, batch);
+    auto *dev = ggml_backend_dev_by_type(GGML_BACKEND_DEVICE_TYPE_CPU);
+    auto *reg = dev ? ggml_backend_dev_backend_reg(dev) : nullptr;
+    auto *new_fn = reg ? (decltype(ggml_threadpool_new) *) ggml_backend_reg_get_proc_address(reg, "ggml_threadpool_new") : nullptr;
+    if (!new_fn) return false;
+    ggml_threadpool_params tp = pool_params(gen);
+    ggml_threadpool_params tpb = pool_params(batch);
+    if (!ggml_threadpool_params_match(&tp, &tpb)) {
+        g_pool_batch = new_fn(&tpb);
+        if (!g_pool_batch) return false;
+        tp.paused = true;
+    }
+    g_pool = new_fn(&tp);
+    if (!g_pool) { free_pools(); llama_set_n_threads(g_ctx, gen, batch); return false; }
+    llama_attach_threadpool(g_ctx, g_pool, g_pool_batch);
+    return true;
+}
+
 void free_turn() {
     if (g_sampler) { common_sampler_free(g_sampler); g_sampler = nullptr; }
     g_pending_utf8.clear();
@@ -99,6 +153,7 @@ void free_turn() {
 void free_all() {
     free_turn();
     if (g_batch.token != nullptr) { llama_batch_free(g_batch); g_batch = {}; }
+    free_pools();
     if (g_ctx) { llama_free(g_ctx); g_ctx = nullptr; }
     if (g_model) { llama_model_free(g_model); g_model = nullptr; }
     g_cached.clear();
@@ -152,6 +207,7 @@ Java_com_application_nox_gguf_GgufNative_nativeLoad(JNIEnv *env, jobject, jstrin
     }
     if (!g_ctx) { LOGe("contexte impossible (mémoire ?)"); free_all(); return JNI_FALSE; }
     g_batch = llama_batch_init(kBatchSize, 0, 1);
+    use_threads(cp.n_threads, cp.n_threads);
     LOGi("modèle prêt : %s (cpu %s, contexte %d)", path.c_str(), g_cpu_variant.c_str(), (int) llama_n_ctx(g_ctx));
     return JNI_TRUE;
 }
@@ -353,7 +409,7 @@ Java_com_application_nox_gguf_GgufNative_nativeBench(JNIEnv *env, jobject, jint 
         "du vent et des saisons qui passent sur la ville, puis des gens qui se retrouvent le soir pour discuter.", true, true);
     if (tokens.size() < 40) return nullptr;
     const int n_prompt = 32, n_gen = 8;
-    llama_set_n_threads(g_ctx, nThreads, nThreads);
+    use_threads(nThreads, nThreads);
     using clk = std::chrono::steady_clock;
     common_batch_clear(g_batch);
     for (int j = 0; j < n_prompt; j++) common_batch_add(g_batch, tokens[j], j, {0}, j == n_prompt - 1);
@@ -376,8 +432,19 @@ Java_com_application_nox_gguf_GgufNative_nativeBench(JNIEnv *env, jobject, jint 
     return arr;
 }
 
-// Fils utilisés pour écrire (un jeton à la fois) et pour lire (blocs).
-extern "C" JNIEXPORT void JNICALL
+// Fils utilisés pour écrire (un jeton à la fois) et pour lire (blocs). true : réserves fixées sur les cœurs rapides.
+extern "C" JNIEXPORT jboolean JNICALL
 Java_com_application_nox_gguf_GgufNative_nativeSetThreads(JNIEnv *, jobject, jint gen, jint batch) {
-    if (g_ctx) llama_set_n_threads(g_ctx, std::max(1, (int) gen), std::max(1, (int) batch));
+    return use_threads(gen, batch) ? JNI_TRUE : JNI_FALSE;
+}
+
+// Numéros des cœurs rapides (à donner avant le chargement).
+extern "C" JNIEXPORT void JNICALL
+Java_com_application_nox_gguf_GgufNative_nativeSetFastCores(JNIEnv *env, jobject, jintArray cores) {
+    g_fast_cores.clear();
+    if (!cores) return;
+    const jsize n = env->GetArrayLength(cores);
+    std::vector<jint> buf(n);
+    env->GetIntArrayRegion(cores, 0, n, buf.data());
+    for (jint c : buf) g_fast_cores.push_back((int) c);
 }

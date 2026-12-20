@@ -52,8 +52,9 @@ object Briefing {
     // ---------------------------------------------------------------- rubriques
 
     private fun weather(city: String): String? {
-        val geo = JSONObject(get("https://geocoding-api.open-meteo.com/v1/search?count=1&language=fr&name=" + URLEncoder.encode(city.ifBlank { "Pau" }, "UTF-8")))
-        val place = geo.optJSONArray("results")?.optJSONObject(0) ?: return "Météo : je ne trouve pas la ville « $city »."
+        val name = city.ifBlank { "Pau" }
+        val geo = JSONObject(get("https://geocoding-api.open-meteo.com/v1/search?count=10&language=fr&name=" + URLEncoder.encode(name, "UTF-8")))
+        val place = pickPlace(geo.optJSONArray("results"), name) ?: return "Météo : je ne trouve pas la ville « $city »."
         val lat = place.getDouble("latitude"); val lon = place.getDouble("longitude")
         val w = JSONObject(get("https://api.open-meteo.com/v1/forecast?latitude=$lat&longitude=$lon" +
             "&current=temperature_2m,weather_code&daily=temperature_2m_min,temperature_2m_max,precipitation_probability_max,weather_code" +
@@ -68,6 +69,19 @@ object Briefing {
         val umbrella = when { rain >= 60 -> " Prends un parapluie : $rain % de risque de pluie."; rain in 30..59 -> " Risque de pluie : $rain %."; else -> "" }
         return "Météo à ${place.optString("name", city)} : $sky, de $min à $max degrés.$now$umbrella"
     }
+
+    /** Nom exact d'abord (en France de préférence), puis une ville française, puis le premier résultat. */
+    private fun pickPlace(results: org.json.JSONArray?, wanted: String): JSONObject? {
+        if (results == null || results.length() == 0) return null
+        val all = (0 until results.length()).mapNotNull { results.optJSONObject(it) }
+        val key = fold(wanted)
+        val exact = all.filter { fold(it.optString("name")) == key }
+        return exact.firstOrNull { it.optString("country_code") == "FR" } ?: exact.firstOrNull()
+            ?: all.firstOrNull { it.optString("country_code") == "FR" } ?: all.first()
+    }
+
+    private fun fold(s: String) = java.text.Normalizer.normalize(s.trim().lowercase(), java.text.Normalizer.Form.NFD)
+        .replace(Regex("\\p{Mn}+"), "").replace('-', ' ')
 
     private fun sky(code: Int) = when (code) {
         0 -> "grand soleil"; 1 -> "plutôt ensoleillé"; 2 -> "partiellement nuageux"; 3 -> "couvert"

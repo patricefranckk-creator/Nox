@@ -251,12 +251,15 @@ class LlmEngine(
      * Cœurs rapides seulement (fréquence max ≥ 85 % de la plus haute) : llama.cpp attend le fil le plus lent
      * à chaque étape, un petit cœur en plus ralentit tout (Snapdragon 6 Gen 4 : 4 grands cœurs + 4 petits).
      */
-    private fun fastCores(): Int {
+    private fun fastCores(): Int = fastCoreIds().size.takeIf { it > 0 }?.coerceIn(2, 6) ?: bigCores()
+
+    /** Numéros des cœurs rapides (vide si les fréquences ne sont pas lisibles). */
+    private fun fastCoreIds(): List<Int> {
         val freqs = (0 until Runtime.getRuntime().availableProcessors()).mapNotNull { i ->
-            try { File("/sys/devices/system/cpu/cpu$i/cpufreq/cpuinfo_max_freq").readText().trim().toLong() } catch (_: Exception) { null }
+            try { i to File("/sys/devices/system/cpu/cpu$i/cpufreq/cpuinfo_max_freq").readText().trim().toLong() } catch (_: Exception) { null }
         }
-        val top = freqs.maxOrNull() ?: return bigCores()
-        return freqs.count { it >= top * 85 / 100 }.coerceIn(2, 6)
+        val top = freqs.maxOfOrNull { it.second } ?: return emptyList()
+        return freqs.filter { it.second >= top * 85 / 100 }.map { it.first }
     }
 
     /**
@@ -462,11 +465,11 @@ class LlmEngine(
             if (hits.isNotEmpty()) NoxLog.i("RAG", "Injection auto ${hits.size} extrait(s) en $lastRagMs ms : " + hits.joinToString(" | ") { "${it.chunk.title.take(30)} (${it.why})" })
             else if (!rag) NoxLog.d("RAG", "Message parlé : pas de fiches (seulement si demandé)")
             else NoxLog.d("RAG", "Rien d'assez pertinent ($lastRagMs ms)")
-            val ctxBlock = library.contextBlock(hits).let { b ->
-                if (!gguf || b.length <= GGUF_CONTEXT_CHARS) b
-                else b.take(GGUF_CONTEXT_CHARS).substringBeforeLast('\n').ifBlank { b.take(GGUF_CONTEXT_CHARS) }
-                    .also { NoxLog.i("GEN", "GGUF : extraits réduits de ${b.length} à ${it.length} caractères (lecture lente sur processeur)") }
-            }
+            // GGUF : le processeur relit chaque caractère avant le 1er mot → 2 extraits, chacun réduit à son
+            // passage le plus proche de la question
+            val ctxBlock = if (gguf) library.contextBlock(hits.take(GGUF_RAG_HITS), GGUF_RAG_CHARS, focus = text, perHit = GGUF_RAG_PER_HIT)
+                .also { if (it.isNotEmpty()) NoxLog.i("GEN", "GGUF : ${minOf(hits.size, GGUF_RAG_HITS)} extrait(s) réduits à ${it.length} caractères") }
+            else library.contextBlock(hits)
             heavyChars = ctxBlock.length
             if (hits.isNotEmpty()) { val titles = hits.map { it.chunk.title }; post { l.onContext(titles) } }
             val asked = if (hint != null && skillsActive) "$text\n(outil adapté : « $hint »)" else text
@@ -755,7 +758,9 @@ class LlmEngine(
         }
         val ctxWanted = ResourceManager.contextFor(prefs.contextTokens)
         val threads = fastCores()
-        NoxLog.i("MOTEUR", "Moteur GGUF (llama.cpp) · module CPU ${GgufNative.cpuVariant} · $threads fils (cœurs rapides) · contexte demandé $ctxWanted")
+        val coreIds = fastCoreIds()
+        try { GgufNative.nativeSetFastCores(coreIds.toIntArray()) } catch (t: Throwable) { NoxLog.w("MOTEUR", "Cœurs rapides non transmis", t) }
+        NoxLog.i("MOTEUR", "Moteur GGUF (llama.cpp) · module CPU ${GgufNative.cpuVariant} · $threads fils sur les cœurs ${coreIds.joinToString(",").ifEmpty { "?" }} · contexte demandé $ctxWanted")
         var ok = false
         for (c in linkedSetOf(ctxWanted, 4096, 2048)) {
             if (c > ctxWanted) continue
@@ -800,7 +805,9 @@ class LlmEngine(
         val prefix = a.commonPrefixWith(b)
         if (prefix.isEmpty()) return
         val t0 = System.nanoTime()
-        val read = try { GgufNative.nativePrefill(prefix) } catch (t: Throwable) { NoxLog.e("GEN", "Lecture d'avance GGUF", t); -1 }
+        // la vectorisation de fond attend la fin : les deux se partagent la mémoire du téléphone
+        val lease = ResourceManager.begin(ResourcePolicy.Activity.INFERENCE)
+        val read = try { GgufNative.nativePrefill(prefix) } catch (t: Throwable) { NoxLog.e("GEN", "Lecture d'avance GGUF", t); -1 } finally { lease.release() }
         if (read > 0) NoxLog.i("GEN", "Lecture d'avance GGUF : $read jetons en ${(System.nanoTime() - t0) / 1_000_000} ms")
     }
 
@@ -812,8 +819,8 @@ class LlmEngine(
     private fun tuneThreads(file: File, onStatus: (String) -> Unit) {
         val saved = prefs.ggufThreads(file.name).split(',').mapNotNull { it.toIntOrNull() }
         if (saved.size == 2) {
-            GgufNative.nativeSetThreads(saved[0], saved[1])
-            NoxLog.i("MOTEUR", "GGUF : ${saved[0]} fils pour écrire, ${saved[1]} pour lire (réglage mémorisé)")
+            val pinned = GgufNative.nativeSetThreads(saved[0], saved[1])
+            NoxLog.i("MOTEUR", "GGUF : ${saved[0]} fils pour écrire, ${saved[1]} pour lire (réglage mémorisé) · ${pinLabel(pinned)}")
             return
         }
         val cpus = Runtime.getRuntime().availableProcessors()
@@ -835,10 +842,12 @@ class LlmEngine(
             GgufNative.nativeSetThreads(fastCores(), fastCores())
             return
         }
-        GgufNative.nativeSetThreads(bestGen.first, bestRead.first)
+        val pinned = GgufNative.nativeSetThreads(bestGen.first, bestRead.first)
         prefs.setGgufThreads(file.name, "${bestGen.first},${bestRead.first}")
-        NoxLog.p("MOTEUR", "GGUF : réglage des cœurs en ${clock.ms()} ms · ${lines.joinToString(" · ")} · retenu ${bestGen.first} fils pour écrire, ${bestRead.first} pour lire")
+        NoxLog.p("MOTEUR", "GGUF : réglage des cœurs en ${clock.ms()} ms · ${lines.joinToString(" · ")} · retenu ${bestGen.first} fils pour écrire, ${bestRead.first} pour lire · ${pinLabel(pinned)}")
     }
+
+    private fun pinLabel(pinned: Boolean) = if (pinned) "fils fixés sur les cœurs rapides" else "fils libres (réserve refusée)"
 
     private fun ggufNewConversation(history: List<ChatMsg>) {
         baseChars = systemPrompt(false).length
@@ -964,6 +973,10 @@ class LlmEngine(
         private const val GGUF_ANSWER_TOKENS = 512
         /** En GGUF, extraits (bibliothèque, internet) limités : llama.cpp les lit à ~15-20 jetons/s sur processeur. */
         private const val GGUF_CONTEXT_CHARS = 2000
+        /** Fiches injectées automatiquement en GGUF : 2 passages ciblés (≈ 170 jetons avec le cadre). */
+        private const val GGUF_RAG_HITS = 2
+        private const val GGUF_RAG_PER_HIT = 260
+        private const val GGUF_RAG_CHARS = 800
         /** En GGUF, historique repris à l'ouverture (~500 jetons, relus en 25-35 s pendant que tu lis). */
         private const val GGUF_HISTORY_CHARS = 1800
 
@@ -1043,6 +1056,7 @@ class TranscriptExtractor {
  * avant leur réponse, même si une balise arrive coupée entre deux morceaux du flux.
  */
 class ThinkFilter {
+    private companion object { val CJK = Regex("[\\u3000-\\u30FF\\u3400-\\u9FFF\\uF900-\\uFAFF\\uAC00-\\uD7AF\\uFF00-\\uFF65]+") }
     private val pending = StringBuilder()
     private var inThink = false
     private var started = false
@@ -1067,7 +1081,8 @@ class ThinkFilter {
             pending.delete(0, pending.length - keep)
             break
         }
-        var text = out.toString()
+        // caractères chinois, japonais, coréens échappés des modèles multilingues : ni affichés ni lus
+        var text = CJK.replace(out, "")
         if (!started) {
             text = text.trimStart()
             if (text.isNotEmpty()) started = true

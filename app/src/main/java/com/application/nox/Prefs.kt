@@ -151,8 +151,9 @@ class Prefs(ctx: Context) {
 
     /** Configurations GPU qui ont fait planter le pilote : la cascade les saute. */
     /** Fils retenus par le réglage automatique pour un modèle GGUF : « écriture,lecture », vide si jamais mesuré. */
-    fun ggufThreads(file: String): String = sp.getString("gguf_threads_$file", "") ?: ""
-    fun setGgufThreads(file: String, v: String) { sp.edit().putString("gguf_threads_$file", v).apply() }
+    /** Réglage des fils GGUF mesuré avec les réserves de fils fixées (« v2 » : l'ancien réglage, sans réserve, est remesuré). */
+    fun ggufThreads(file: String): String = sp.getString("gguf_threads_v2_$file", "") ?: ""
+    fun setGgufThreads(file: String, v: String) { sp.edit().remove("gguf_threads_$file").putString("gguf_threads_v2_$file", v).apply() }
 
     var gpuBad: Set<String>
         get() = sp.getStringSet("gpu_bad", emptySet())?.toSet() ?: emptySet()

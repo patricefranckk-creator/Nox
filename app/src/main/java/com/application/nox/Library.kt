@@ -25,18 +25,43 @@ import kotlin.math.sqrt
  *  - Sources : documents importés, notes/listes, anciennes conversations (mémoire épisodique).
  *  - Recherche par mots-clés (BM25, toujours dispo) + recherche par le sens (EmbeddingGemma 2, si installé),
  *    fusionnées par Reciprocal Rank Fusion : on garde le meilleur des deux mondes.
- *  - Tout est stocké dans une base SQLite du téléphone ; l'index tient en mémoire (rapide).
+ *  - Tout est stocké dans une base SQLite du téléphone. En mémoire, chaque extrait garde seulement une
+ *    empreinte compacte : ses mots sous forme de numéros, et les 256 premières valeurs de son vecteur en
+ *    8 bits (EmbeddingGemma est entraîné pour qu'un début de vecteur reste un bon vecteur). Les meilleurs
+ *    candidats sont ensuite revérifiés avec leur vecteur complet, lu sur le disque.
  */
 class Library(private val ctx: Context, private val store: ModelStore) {
 
-    data class Chunk(val id: Long, val source: String, val title: String, val text: String, val time: Long, var vec: FloatArray?) {
-        val terms: List<String> by lazy { Text.terms(title + " " + text) }
+    /**
+     * Un extrait. [terms] : ses mots (numéros du dictionnaire de la bibliothèque) ; [small] : empreinte 8 bits
+     * des [SMALL_DIM] premières valeurs du vecteur, à multiplier par [scale] ; null tant qu'il n'est pas vectorisé.
+     */
+    class Chunk(val id: Long, val source: String, val title: String, val text: String, val time: Long, val terms: IntArray) {
+        @Volatile var small: ByteArray? = null; private set
+        @Volatile var scale = 0f; private set
+        val hasVec get() = small != null
+
+        fun setVector(v: FloatArray?) {
+            if (v == null) { small = null; return }
+            val n = minOf(SMALL_DIM, v.size)
+            var norm = 0.0
+            for (i in 0 until n) norm += v[i] * v[i]
+            val inv = if (norm > 0) (1.0 / sqrt(norm)).toFloat() else 0f
+            var max = 0f
+            for (i in 0 until n) max = maxOf(max, kotlin.math.abs(v[i] * inv))
+            val sc = if (max > 0f) max / 127f else 1f
+            small = ByteArray(n) { i -> Math.round(v[i] * inv / sc).coerceIn(-127, 127).toByte() }
+            scale = sc
+        }
     }
 
     data class Hit(val chunk: Chunk, val score: Double, val why: String, val cos: Double = 0.0, val bm25: Double = 0.0)
 
     private val db = Db(ctx)
-    private val worker = Executors.newSingleThreadExecutor { r -> Thread(r, "nox-rag").apply { priority = Thread.NORM_PRIORITY - 1 } }
+    // priorité basse : les fils de calcul d'EmbeddingGemma, créés depuis ce fil, en héritent
+    private val worker = Executors.newSingleThreadExecutor { r ->
+        Thread({ android.os.Process.setThreadPriority(android.os.Process.THREAD_PRIORITY_BACKGROUND); r.run() }, "nox-rag")
+    }
     private val chunks = ArrayList<Chunk>()
     /**
      * Résultats récents, mutualisés entre l'aiguillage et la génération : même requête, mêmes filtres,
@@ -50,9 +75,12 @@ class Library(private val ctx: Context, private val store: ModelStore) {
     @Volatile var searched = 0; private set
     private val lock = Any()
 
-    // BM25
-    private val df = HashMap<String, Int>()
+    // BM25 : mots → numéros (un mot n'est gardé qu'une fois en mémoire), fréquence de chaque numéro
+    private val dict = HashMap<String, Int>()
+    private val df = HashMap<Int, Int>()
     private var avgLen = 1.0
+    /** Dimension des vecteurs complets stockés sur le disque (0 si aucun). */
+    @Volatile private var fullDim = 0
 
     /** Mis à vrai par le moteur pendant une génération : la vectorisation de fond se met en pause. */
 
@@ -64,7 +92,14 @@ class Library(private val ctx: Context, private val store: ModelStore) {
 
     init {
         worker.execute {
-            synchronized(lock) { chunks.addAll(db.loadAll()); rebuildStats(); gen++ }
+            synchronized(lock) {
+                db.forEach { id, source, title, text, time, vec ->
+                    val c = Chunk(id, source, title, text, time, termIds(title + " " + text))
+                    if (vec != null) { c.setVector(vec); fullDim = vec.size }
+                    chunks += c
+                }
+                rebuildStats(); gen++
+            }
             enableSemantic()
         }
     }
@@ -155,7 +190,7 @@ class Library(private val ctx: Context, private val store: ModelStore) {
     /** Vectorise en tâche de fond les extraits qui ne le sont pas encore. */
     private fun embedPending() {
         if (embedder == null) return
-        val todo = synchronized(lock) { chunks.filter { it.vec == null } }
+        val todo = synchronized(lock) { chunks.filter { !it.hasVec } }
         if (todo.isEmpty()) return
         val clock = NoxLog.chrono()
         var ok = 0
@@ -163,7 +198,8 @@ class Library(private val ctx: Context, private val store: ModelStore) {
             ResourceManager.awaitMaintenance()       // le pilotage des ressources dit quand avancer
             if (i > 0 && i % 100 == 0) NoxLog.i("RAG", "Vectorisation… $i/${todo.size}")
             val v = embed(c.title + "\n" + c.text, query = false) ?: continue
-            c.vec = v
+            c.setVector(v)
+            fullDim = v.size
             gen++
             db.setVec(c.id, v)
             ok++
@@ -225,7 +261,7 @@ class Library(private val ctx: Context, private val store: ModelStore) {
 
     // ================================================================ Freekipedia
 
-    data class FkResult(val fiches: Int, val passages: Int, val nouvelles: Int, val maj: Int, val info: String, val vecteurs: Int = 0)
+    data class FkResult(val fiches: Int, val passages: Int, val nouvelles: Int, val maj: Int, val info: String, val vecteurs: Int = 0, val ignorees: Int = 0)
 
     /**
      * Intègre un fichier produit par Freekipedia : format Nox (« nox_….db », Freekipedia 4), format 3
@@ -272,7 +308,7 @@ class Library(private val ctx: Context, private val store: ModelStore) {
                         v3 -> "SELECT texte, NULL, NULL FROM passages WHERE fiche_uid = ? ORDER BY ordre"
                         else -> "SELECT texte, NULL, NULL FROM chunks WHERE fiche_uid = ? ORDER BY ordre"
                     }
-                    var passages = 0; var nouvelles = 0; var maj = 0; var vecteurs = 0
+                    var passages = 0; var nouvelles = 0; var maj = 0; var vecteurs = 0; var ignorees = 0
                     val w = db.writableDatabase
                     w.beginTransaction()
                     try { for (f in fiches) {
@@ -290,6 +326,11 @@ class Library(private val ctx: Context, private val store: ModelStore) {
                             }
                         }
                         val source = "fk:$uid"
+                        if (tinyNotice(f.filterNotNull().joinToString(" "), texts.sumOf { it.length })) {
+                            if (source in existing) removeSourceNow(source)
+                            ignorees++
+                            continue
+                        }
                         if (source in existing) maj++ else nouvelles++
                         removeSourceNow(source)
                         val title = f[5] ?: noxTitle ?: if (v3) {
@@ -305,8 +346,8 @@ class Library(private val ctx: Context, private val store: ModelStore) {
                     } finally { w.endTransaction() }
                     val info = listOfNotNull(meta["date"]?.let { "du $it" }, meta["producteur"],
                         if (v3 || biblio) meta["requete"]?.let { "« $it »" } else if (meta["complet"] == "1") "base complète" else "mise à jour").joinToString(" · ")
-                    val r = FkResult(fiches.size, passages, nouvelles, maj, info, vecteurs)
-                    NoxLog.p("RAG", "Freekipedia intégré en ${clock.ms()} ms : ${r.fiches} fiches ($nouvelles nouvelles, $maj remplacées), $passages passages, $vecteurs vecteurs repris · $info")
+                    val r = FkResult(fiches.size - ignorees, passages, nouvelles, maj, info, vecteurs, ignorees)
+                    NoxLog.p("RAG", "Freekipedia intégré en ${clock.ms()} ms : ${r.fiches} fiches ($nouvelles nouvelles, $maj remplacées, $ignorees trop courtes ignorées), $passages passages, $vecteurs vecteurs repris · $info")
                     main.post { onDone(r, null) }
                 } finally {
                     src.close()
@@ -317,6 +358,31 @@ class Library(private val ctx: Context, private val store: ModelStore) {
                 NoxLog.e("RAG", "Import Freekipedia impossible", t)
                 main.post { onDone(null, t.message ?: "fichier illisible") }
             }
+        }
+    }
+
+    /**
+     * Petite fiche Wikidata ou Wiktionnaire (moins de [TINY_NOTICE] caractères) : une ligne de définition qui
+     * ressemble par le sens à beaucoup de questions sans y répondre. Elle est laissée de côté.
+     */
+    private fun tinyNotice(meta: String, chars: Int): Boolean {
+        val m = meta.lowercase(Locale.ROOT)
+        return chars < TINY_NOTICE && ("wikidata" in m || "wiktionnaire" in m || "wiktionary" in m)
+    }
+
+    /** Petites fiches Wikidata / Wiktionnaire déjà intégrées (sources). */
+    fun tinyFreekipedia(): Set<String> = synchronized(lock) {
+        chunks.filter { it.source.startsWith("fk:") }.groupBy { it.source }
+            .filter { (_, l) -> tinyNotice(l.first().title, l.sumOf { it.text.length }) }.keys
+    }
+
+    /** Retire les petites fiches Wikidata / Wiktionnaire déjà intégrées. Renvoie leur nombre. */
+    fun removeTinyFreekipedia(done: (Int) -> Unit) {
+        worker.execute {
+            val gone = tinyFreekipedia()
+            gone.forEach { removeSourceNow(it) }
+            NoxLog.i("RAG", "${gone.size} petite(s) fiche(s) Wikidata / Wiktionnaire retirée(s)")
+            android.os.Handler(android.os.Looper.getMainLooper()).post { done(gone.size) }
         }
     }
 
@@ -340,7 +406,8 @@ class Library(private val ctx: Context, private val store: ModelStore) {
             val t = parts[i]
             val v = vecs?.getOrNull(i)
             val id = db.insert(source, title, t, now, v)
-            Chunk(id, source, title, t, now, v)
+            if (v != null) fullDim = v.size
+            Chunk(id, source, title, t, now, synchronized(lock) { termIds(title + " " + t) }).also { it.setVector(v) }
         }
         synchronized(lock) { chunks.addAll(added); stat(added); gen++ }
         return added.size
@@ -384,11 +451,12 @@ class Library(private val ctx: Context, private val store: ModelStore) {
     }
 
     private fun searchNow(q: String, k: Int, excludeChatsAfter: Long, strict: Boolean): List<Hit> {
-        val qTerms = Text.terms(q).distinct()
-        val dfQ = HashMap<String, Int>()
+        val qWords = Text.terms(q).distinct()
+        val qIds = HashSet<Int>()
+        val dfQ = HashMap<Int, Int>()
         var avg: Double
         val pool = synchronized(lock) {
-            qTerms.forEach { t -> dfQ[t] = df[t] ?: 0 }
+            for (w in qWords) dict[w]?.let { id -> qIds += id; dfQ[id] = df[id] ?: 0 }
             avg = avgLen
             chunks.filter { !(it.source.startsWith("chat:") && it.time >= excludeChatsAfter) }
         }
@@ -397,31 +465,33 @@ class Library(private val ctx: Context, private val store: ModelStore) {
         // --- BM25
         val n = pool.size.toDouble()
         val bm = HashMap<Long, Double>()
-        if (qTerms.isNotEmpty()) for (c in pool) {
-            val tf = HashMap<String, Int>()
-            for (t in c.terms) if (t in qTerms) tf[t] = (tf[t] ?: 0) + 1
-            if (tf.isEmpty()) continue
-            var s = 0.0
+        if (qIds.isNotEmpty()) for (c in pool) {
+            var tf: HashMap<Int, Int>? = null
+            for (t in c.terms) if (t in qIds) { if (tf == null) tf = HashMap(); tf[t] = (tf[t] ?: 0) + 1 }
+            if (tf == null) continue
+            var sc = 0.0
             val len = c.terms.size.toDouble()
             for ((t, f) in tf) {
                 val d = (dfQ[t] ?: 1).coerceAtLeast(1).toDouble()
                 val idf = ln(1 + (n - d + 0.5) / (d + 0.5))
-                s += idf * (f * 2.2) / (f + 1.2 * (0.25 + 0.75 * len / avg))
+                sc += idf * (f * 2.2) / (f + 1.2 * (0.25 + 0.75 * len / avg))
             }
             // part des termes de la requête couverts : évite qu'un seul mot commun suffise
-            s *= 0.5 + 0.5 * tf.size / qTerms.size
-            bm[c.id] = s
+            sc *= 0.5 + 0.5 * tf.size / qWords.size
+            bm[c.id] = sc
         }
 
-        // --- Sens (cosinus)
-        val cos = HashMap<Long, Double>()
+        // --- Sens : empreintes 8 bits pour tout le monde, vecteur complet pour les meilleurs candidats
         val qv = if (semantic) queryVector(q) else null
-        if (qv != null) for (c in pool) {
-            val v = c.vec ?: continue
-            if (v.size != qv.size) continue
-            var dot = 0.0
-            for (i in v.indices) dot += v[i] * qv[i]
-            cos[c.id] = dot
+        val cos = HashMap<Long, Double>()
+        var approxCount = 0
+        if (qv != null) {
+            val qs = smallQuery(qv)
+            val approx = HashMap<Long, Double>()
+            for (c in pool) { val v = c.small ?: continue; approx[c.id] = approxDot(qs, v, c.scale) }
+            approxCount = approx.size
+            val candidates = (top(approx, RESCORE).map { it.key } + top(bm, 30).map { it.key }).distinct()
+            cos.putAll(exactCos(qv, candidates, approx))
         }
 
         // --- Fusion RRF
@@ -429,20 +499,67 @@ class Library(private val ctx: Context, private val store: ModelStore) {
         top(bm, 30).forEachIndexed { r, e -> rrf[e.key] = (rrf[e.key] ?: 0.0) + 1.0 / (60 + r) }
         top(cos, 30).forEachIndexed { r, e -> rrf[e.key] = (rrf[e.key] ?: 0.0) + 1.0 / (60 + r) }
 
-        NoxLog.d("RAG", "Recherche « ${q.take(50)} » : ${pool.size} extraits, BM25 ${bm.size} touchés, sens ${if (qv != null) cos.size else "off"}")
+        NoxLog.d("RAG", "Recherche « ${q.take(50)} » : ${pool.size} extraits, BM25 ${bm.size} touchés, sens ${if (qv != null) "$approxCount (${cos.size} revérifiés)" else "off"}")
         val byId = pool.associateBy { it.id }
         return rrf.entries.sortedByDescending { it.value }.mapNotNull { e ->
             val c = byId[e.key] ?: return@mapNotNull null
             val b = bm[e.key] ?: 0.0
-            val s = cos[e.key] ?: 0.0
+            val sim = cos[e.key] ?: 0.0
             val relevant = when {
                 // sans EmbeddingGemma, seuls les mots décident : on exige qu'ils soient tous dans l'extrait
-                qv == null -> if (strict) keywordsOnlyOk(c, qTerms, b) else b > 0.0
-                strict -> s >= COS_STRONG || (b >= BM25_STRONG && s >= COS_MID)
-                else -> s >= COS_WEAK || (b > 0.0 && s >= COS_WEAK - 0.04)
+                qv == null -> if (strict) keywordsOnlyOk(c, qIds, qWords.size, b) else b > 0.0
+                strict -> strictOk(sim, coverage(c, qIds, qWords.size))
+                else -> sim >= COS_WEAK || (b > 0.0 && sim >= COS_WEAK - 0.04)
             }
-            if (!relevant) null else Hit(c, e.value, if (s > 0) String.format(Locale.ROOT, "sens %.2f", s) else "mots-clés", s, b)
+            if (!relevant) null else Hit(c, e.value, if (sim > 0) String.format(Locale.ROOT, "sens %.2f", sim) else "mots-clés", sim, b)
         }.take(k)
+    }
+
+    /**
+     * Injection automatique : un sens très proche suffit seul ; un sens assez proche exige en plus qu'au moins
+     * la moitié des mots de la question soient dans l'extrait. Avec des milliers de fiches, il y a toujours un
+     * passage vaguement proche (≈ 0,74–0,77) : c'est ce bruit-là qui est écarté.
+     */
+    private fun strictOk(sim: Double, cov: Double) = sim >= COS_ALONE || (sim >= COS_STRONG && cov >= 0.5)
+
+    /** Part des mots de la question présents dans l'extrait (titre compris). */
+    private fun coverage(c: Chunk, qIds: Set<Int>, asked: Int): Double {
+        if (asked == 0) return 0.0
+        var found = 0
+        val seen = HashSet<Int>()
+        for (t in c.terms) if (t in qIds && seen.add(t)) found++
+        return found.toDouble() / asked
+    }
+
+    /** Début du vecteur de la question, renormalisé, pour le comparer aux empreintes. */
+    private fun smallQuery(qv: FloatArray): FloatArray {
+        val n = minOf(SMALL_DIM, qv.size)
+        var norm = 0.0
+        for (i in 0 until n) norm += qv[i] * qv[i]
+        val inv = if (norm > 0) (1.0 / sqrt(norm)).toFloat() else 0f
+        return FloatArray(n) { qv[it] * inv }
+    }
+
+    private fun approxDot(qs: FloatArray, v: ByteArray, scale: Float): Double {
+        if (v.size != qs.size) return 0.0
+        var dot = 0f
+        for (i in qs.indices) dot += qs[i] * v[i]
+        return (dot * scale).toDouble()
+    }
+
+    /** Cosinus exacts des [ids], avec les vecteurs complets lus sur le disque (repli : l'empreinte). */
+    private fun exactCos(qv: FloatArray, ids: List<Long>, approx: Map<Long, Double>): Map<Long, Double> {
+        val out = HashMap<Long, Double>()
+        val full = try { db.vectors(ids) } catch (t: Throwable) { NoxLog.w("RAG", "Vecteurs complets illisibles", t); emptyMap() }
+        for (id in ids) {
+            val v = full[id]
+            if (v != null && v.size == qv.size) {
+                var dot = 0.0
+                for (i in v.indices) dot += v[i] * qv[i]
+                out[id] = dot
+            } else approx[id]?.let { out[id] = it }
+        }
+        return out
     }
 
     /**
@@ -461,14 +578,13 @@ class Library(private val ctx: Context, private val store: ModelStore) {
             return emptyList()
         }
         // les anciennes conversations ressemblent toutes à une voix qui parle : jamais par l'audio
-        val pool = synchronized(lock) { chunks.filter { it.vec != null && !it.source.startsWith("chat:") } }
-        val scored = pool.mapNotNull { c ->
-            val v = c.vec!!
-            if (v.size != qv.size) return@mapNotNull null
-            var dot = 0.0
-            for (i in v.indices) dot += v[i] * qv[i]
-            c to dot
-        }.sortedByDescending { it.second }
+        val pool = synchronized(lock) { chunks.filter { it.hasVec && !it.source.startsWith("chat:") } }
+        val qs = smallQuery(qv)
+        val approx = HashMap<Long, Double>()
+        for (c in pool) approx[c.id] = approxDot(qs, c.small ?: continue, c.scale)
+        val exact = exactCos(qv, top(approx, RESCORE).map { it.key }, approx)
+        val byId = pool.associateBy { it.id }
+        val scored = exact.entries.sortedByDescending { it.value }.mapNotNull { en -> byId[en.key]?.let { it to en.value } }
         NoxLog.p("RAG", "Recherche vocale en ${clock.ms()} ms · meilleurs scores " +
             scored.take(3).joinToString(" | ") { String.format(Locale.ROOT, "%.2f %s", it.second, it.first.title.take(24)) })
         return scored.filter { it.second >= COS_AUDIO }.take(k).map { (c, sc) -> Hit(c, sc, String.format(Locale.ROOT, "voix %.2f", sc)) }
@@ -485,14 +601,18 @@ class Library(private val ctx: Context, private val store: ModelStore) {
         return out
     }
 
-    /** Bloc de contexte compact à placer devant le message de l'utilisateur. */
-    fun contextBlock(hits: List<Hit>, maxChars: Int = 1600): String {
+    /**
+     * Bloc de contexte compact à placer devant le message de l'utilisateur. Avec [focus] (la question),
+     * chaque extrait est réduit à son passage de [perHit] caractères qui contient le plus de ses mots.
+     */
+    fun contextBlock(hits: List<Hit>, maxChars: Int = 1600, focus: String? = null, perHit: Int = 0): String {
         if (hits.isEmpty()) return ""
         // cadre net : ces notes viennent de Nox, pas de l'utilisateur, et ne doivent pas être commentées
         val sb = StringBuilder("[Notes de référence trouvées automatiquement par Nox, pas envoyées par l'utilisateur. " +
             "Sers-t'en seulement si elles répondent à son message ; sinon ignore-les complètement et n'en parle pas.]\n")
         for (h in hits) {
-            val line = "• ${h.chunk.title} : ${h.chunk.text.replace('\n', ' ')}\n"
+            val body = h.chunk.text.replace('\n', ' ').let { if (focus != null && perHit > 0) Text.excerpt(it, focus, perHit) else it }
+            val line = "• ${h.chunk.title} : $body\n"
             if (sb.length + line.length > maxChars) { if (sb.length < maxChars - 200) sb.append(line.take(maxChars - sb.length - 4)).append("…\n"); break }
             sb.append(line)
         }
@@ -530,7 +650,7 @@ class Library(private val ctx: Context, private val store: ModelStore) {
             val k = Kind.of(source)
             if (kind != null && k != kind) return@mapNotNull null
             if (q.isNotEmpty() && list.none { Text.fold(it.title).contains(q) || Text.fold(it.text).contains(q) }) return@mapNotNull null
-            SourceInfo(source, list.first().title, k, list.size, list.count { it.vec != null },
+            SourceInfo(source, list.first().title, k, list.size, list.count { it.hasVec },
                 list.sumOf { it.text.length }, list.maxOf { it.time })
         }.sortedByDescending { it.time }
     }
@@ -546,7 +666,10 @@ class Library(private val ctx: Context, private val store: ModelStore) {
     }
 
     /** Dimension des vecteurs actuellement stockés (0 si aucun). */
-    fun vectorSize(): Int = synchronized(lock) { chunks.firstOrNull { it.vec != null }?.vec?.size ?: 0 }
+    fun vectorSize(): Int = fullDim
+
+    /** Mémoire occupée par les empreintes de vecteurs, en octets. */
+    fun vectorMemory(): Long = synchronized(lock) { chunks.sumOf { (it.small?.size ?: 0).toLong() } }
 
     // ================================================================ infos
 
@@ -559,7 +682,7 @@ class Library(private val ctx: Context, private val store: ModelStore) {
         val chats = chunks.count { it.source.startsWith("chat:") }
         val notes = chunks.count { it.source.startsWith("note:") }
         val fk = chunks.count { it.source.startsWith("fk:") }
-        val vec = chunks.count { it.vec != null }
+        val vec = chunks.count { it.hasVec }
         "$docs extraits de documents · $fk passages Freekipedia · $notes listes · $chats échanges mémorisés" +
             if (semantic) " · ${vec}/${chunks.size} vectorisés" else " · recherche par mots-clés"
     }
@@ -578,16 +701,22 @@ class Library(private val ctx: Context, private val store: ModelStore) {
         stat(chunks)
     }
 
+    /** Mots d'un texte en numéros du dictionnaire (appelé sous [lock]). */
+    private fun termIds(text: String): IntArray {
+        val words = Text.terms(text)
+        return IntArray(words.size) { i -> dict.getOrPut(words[i]) { dict.size } }
+    }
+
     /** Statistiques BM25 incrémentales : un ajout ou un retrait ne recalcule que les extraits concernés. */
     private fun stat(list: Collection<Chunk>) {
-        for (c in list) { totalTerms += c.terms.size; for (t in c.terms.toSet()) df[t] = (df[t] ?: 0) + 1 }
+        for (c in list) { totalTerms += c.terms.size; for (t in c.terms.toHashSet()) df[t] = (df[t] ?: 0) + 1 }
         avgLen = if (chunks.isEmpty()) 1.0 else totalTerms.toDouble() / chunks.size
     }
 
     private fun unstat(list: Collection<Chunk>) {
         for (c in list) {
             totalTerms -= c.terms.size
-            for (t in c.terms.toSet()) { val n = (df[t] ?: 0) - 1; if (n <= 0) df.remove(t) else df[t] = n }
+            for (t in c.terms.toHashSet()) { val n = (df[t] ?: 0) - 1; if (n <= 0) df.remove(t) else df[t] = n }
         }
         avgLen = if (chunks.isEmpty()) 1.0 else totalTerms.coerceAtLeast(0).toDouble() / chunks.size
     }
@@ -597,18 +726,12 @@ class Library(private val ctx: Context, private val store: ModelStore) {
      * que s'il est le sujet même de la fiche (dans son titre) ; les anciennes conversations ne sont jamais
      * injectées ainsi (un « merci » s'y trouve toujours).
      */
-    private fun keywordsOnlyOk(c: Chunk, qTerms: List<String>, bm25: Double): Boolean {
+    private fun keywordsOnlyOk(c: Chunk, qIds: Set<Int>, asked: Int, bm25: Double): Boolean {
         if (c.source.startsWith("chat:")) return false
-        if (bm25 < BM25_KEYWORDS_ONLY || !covers(c, qTerms)) return false
-        if (qTerms.size >= 2) return true
-        val title = Text.terms(c.title).toHashSet()
-        return qTerms.all { it in title }
-    }
-
-    private fun covers(c: Chunk, qTerms: List<String>): Boolean {
-        if (qTerms.isEmpty()) return false
-        val have = c.terms.toHashSet()
-        return qTerms.all { it in have }
+        if (bm25 < BM25_KEYWORDS_ONLY || asked == 0 || coverage(c, qIds, asked) < 1.0) return false
+        if (asked >= 2) return true
+        val title = synchronized(lock) { Text.terms(c.title).mapNotNull { dict[it] }.toHashSet() }
+        return qIds.all { it in title }
     }
 
     /** Les [n] meilleurs scores sans trier toute la bibliothèque (tas de taille n). */
@@ -628,15 +751,23 @@ class Library(private val ctx: Context, private val store: ModelStore) {
 
     companion object {
         /** Seuils d'injection automatique (prudents : mieux vaut rien qu'un hors-sujet). */
-        // EmbeddingGemma 2 : un texte sans rapport obtient déjà ≈ 0,67–0,72 (mesuré par le diagnostic)
-        const val COS_STRONG = 0.76
-        const val COS_MID = 0.73
+        // EmbeddingGemma 2 : avec 18 000 passages, un texte sans rapport obtient déjà ≈ 0,74–0,77 (diagnostic du 20/12)
+        /** Sens assez proche : injecté si au moins la moitié des mots de la question sont dans l'extrait. */
+        const val COS_STRONG = 0.78
+        /** Sens très proche : injecté même sans mot commun. */
+        const val COS_ALONE = 0.84
         const val COS_WEAK = 0.70
         /** Voix ↔ texte : les scores croisés sont plus bas que texte ↔ texte. */
         const val COS_AUDIO = 0.80
         const val BM25_STRONG = 4.0
         /** Injection automatique sans recherche par le sens : score fort et tous les mots de la question présents. */
         const val BM25_KEYWORDS_ONLY = 5.0
+        /** Valeurs gardées en mémoire par vecteur (début du vecteur EmbeddingGemma, 8 bits). */
+        const val SMALL_DIM = 256
+        /** Candidats revérifiés avec le vecteur complet. */
+        const val RESCORE = 64
+        /** Fiche Wikidata / Wiktionnaire plus courte que ça : ignorée à l'import. */
+        const val TINY_NOTICE = 200
 
         /**
          * Préfixes EmbeddingGemma de la bibliothèque. Freekipedia (ModeleNox) utilise exactement le même
@@ -663,13 +794,19 @@ class Library(private val ctx: Context, private val store: ModelStore) {
 
         override fun onUpgrade(d: SQLiteDatabase, o: Int, n: Int) {}
 
-        fun loadAll(): List<Chunk> {
-            val out = ArrayList<Chunk>()
+        /** Parcourt tous les extraits sans tout garder en mémoire à la fois. */
+        fun forEach(each: (Long, String, String, String, Long, FloatArray?) -> Unit) {
             readableDatabase.rawQuery("SELECT id, source, title, text, time, vec FROM chunks", null).use { c ->
-                while (c.moveToNext()) {
-                    val blob = c.getBlob(5)
-                    out += Chunk(c.getLong(0), c.getString(1), c.getString(2), c.getString(3), c.getLong(4), blob?.let { Library.toFloats(it) })
-                }
+                while (c.moveToNext()) each(c.getLong(0), c.getString(1), c.getString(2), c.getString(3), c.getLong(4), c.getBlob(5)?.let { Library.toFloats(it) })
+            }
+        }
+
+        /** Vecteurs complets de quelques extraits. */
+        fun vectors(ids: List<Long>): Map<Long, FloatArray> {
+            if (ids.isEmpty()) return emptyMap()
+            val out = HashMap<Long, FloatArray>()
+            readableDatabase.rawQuery("SELECT id, vec FROM chunks WHERE vec IS NOT NULL AND id IN (${ids.joinToString(",")})", null).use { c ->
+                while (c.moveToNext()) out[c.getLong(0)] = Library.toFloats(c.getBlob(1))
             }
             return out
         }
@@ -722,6 +859,24 @@ object Text {
             if (t.length - suf.length >= 4 && t.endsWith(suf)) { t = t.dropLast(suf.length); break }
         }
         return t
+    }
+
+    /** Le passage de [len] caractères (phrases entières si possible) qui contient le plus de mots de [query]. */
+    fun excerpt(text: String, query: String, len: Int): String {
+        if (text.length <= len) return text
+        val want = terms(query).toHashSet()
+        val sentences = text.split(Regex("(?<=[.!?…;])\\s+")).filter { it.isNotBlank() }
+        var best = ""
+        var bestScore = -1
+        for (start in sentences.indices) {
+            val sb = StringBuilder()
+            var i = start
+            while (i < sentences.size && (sb.isEmpty() || sb.length + sentences[i].length + 1 <= len)) { if (sb.isNotEmpty()) sb.append(' '); sb.append(sentences[i]); i++ }
+            val piece = if (sb.length > len) sb.substring(0, len).substringBeforeLast(' ') + "…" else sb.toString()
+            val score = terms(piece).toHashSet().count { it in want }
+            if (score > bestScore) { bestScore = score; best = piece }
+        }
+        return best.ifBlank { text.take(len) }
     }
 
     /** Découpe un texte en extraits d'environ 700 caractères, aux frontières de paragraphes puis de phrases. */
