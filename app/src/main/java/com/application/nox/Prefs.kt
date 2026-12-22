@@ -5,6 +5,12 @@ import android.content.Context
 /** Tous les réglages persistants de Nox. */
 class Prefs(ctx: Context) {
     private val sp = ctx.getSharedPreferences("nox", Context.MODE_PRIVATE)
+    private val tallySp = ctx.getSharedPreferences("nox_tally", Context.MODE_PRIVATE)
+
+    /** Compteur des réponses par voie (« sans Gemma · dates », « Gemma »…), pour le diagnostic. */
+    fun tally(route: String) { tallySp.edit().putInt(route, tallySp.getInt(route, 0) + 1).apply() }
+    fun tallies(): Map<String, Int> = tallySp.all.mapNotNull { (k, v) -> (v as? Int)?.let { k to it } }.toMap()
+    fun clearTallies() { tallySp.edit().clear().apply() }
 
     var modelPath: String
         get() = sp.getString("model_path", "") ?: ""

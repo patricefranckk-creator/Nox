@@ -903,7 +903,7 @@ class MainActivity : Activity(), VoiceIn.Listener, VoiceOut.Listener, AudioCaptu
     private fun route(text: String, prior: List<ChatMsg>, view: TurnView, l: LlmEngine.StreamListener, spoken: Boolean) {
         routing = true
         Thread {
-            val toModel: () -> Unit = { main.post { routing = false; lastLibrary = null; engine.send(text, prior, l, hint = Intents.toolHint(text), rag = !spoken); refreshAction() } }
+            val toModel: () -> Unit = { prefs.tally(GEMMA); main.post { routing = false; lastLibrary = null; engine.send(text, prior, l, hint = Intents.toolHint(text), rag = !spoken); refreshAction() } }
             try {
                 val hour = java.util.Calendar.getInstance().get(java.util.Calendar.HOUR_OF_DAY)
                 interp?.let { lang ->
@@ -911,10 +911,29 @@ class MainActivity : Activity(), VoiceIn.Listener, VoiceOut.Listener, AudioCaptu
                     else interpret(text, lang, l)
                     return@Thread
                 }
-                Intents.detect(text, hour)?.let { hit -> special(hit, prior, l); return@Thread }
+                Intents.detect(text, hour)?.let { hit -> prefs.tally("$WITHOUT_GEMMA phrase spéciale"); special(hit, prior, l); return@Thread }
                 // « Crée une image de… » dans le chat local : dessin sur le téléphone, sans internet
-                Cloud.imageRequest(text)?.let { subject -> localImage(text, subject, view, l); return@Thread }
+                Cloud.imageRequest(text)?.let { subject -> prefs.tally("$WITHOUT_GEMMA dessin"); localImage(text, subject, view, l); return@Thread }
                 val clock = Router.timeAnswer(text)
+                // Spécialistes exacts : dates, conversions, puis météo (Open-Meteo)
+                if (clock == null) Experts.answer(text)?.let { ex ->
+                    NoxLog.p("ROUTE", "Spécialiste ${ex.label} : réponse exacte sans Gemma")
+                    prefs.tally("$WITHOUT_GEMMA ${ex.label}")
+                    direct(l, ex.text, ex.label)
+                    return@Thread
+                }
+                if (clock == null) Experts.weather(text)?.let { ask ->
+                    main.post { setMode(NeuronView.State.THINKING, "Je regarde la météo…") }
+                    val t = NoxLog.chrono()
+                    val forecast = try { Briefing.forecast(ask) } catch (e: Throwable) { NoxLog.w("ROUTE", "Météo indisponible : ${e.message}"); null }
+                    if (forecast != null) {
+                        NoxLog.p("ROUTE", "Météo directe (${ask.city ?: "ville du point du matin"}, jour +${ask.day}) en ${t.ms()} ms")
+                        prefs.tally("$WITHOUT_GEMMA météo")
+                        direct(l, forecast, "météo · Open-Meteo")
+                        return@Thread
+                    }
+                    NoxLog.i("ROUTE", "Météo directe impossible : Gemma prend la main")
+                }
                 val chain = if (clock == null && prefs.skillsEnabled) Commands.matchAll(text) else null
                 if (chain != null) {
                     val t = NoxLog.chrono()
@@ -923,6 +942,7 @@ class MainActivity : Activity(), VoiceIn.Listener, VoiceOut.Listener, AudioCaptu
                         catch (e: Throwable) { "${c.label} : impossible (${e.message})" }
                     }
                     NoxLog.p("ROUTE", "${chain.size} commandes directes enchaînées en ${t.ms()} ms : ${chain.joinToString(" → ") { it.skill }}")
+                    prefs.tally("$WITHOUT_GEMMA commande directe")
                     direct(l, outs.joinToString("\n"), "${chain.size} commandes directes")
                     return@Thread
                 }
@@ -935,12 +955,14 @@ class MainActivity : Activity(), VoiceIn.Listener, VoiceOut.Listener, AudioCaptu
                 val web = if (clock == null && done == null && prefs.webSearch) WebSearch.queryOf(text) else null
                 when {
                     done != null -> main.post {
+                        prefs.tally("$WITHOUT_GEMMA commande directe")
                         routing = false
                         lastLibrary = null
                         l.onChunk(done)
                         l.onDone("commande directe")
                     }
                     clock != null -> main.post {
+                        prefs.tally("$WITHOUT_GEMMA horloge")
                         routing = false
                         lastLibrary = null
                         NoxLog.i("ROUTE", "Heure/date donnée par l'horloge du téléphone")
@@ -948,6 +970,7 @@ class MainActivity : Activity(), VoiceIn.Listener, VoiceOut.Listener, AudioCaptu
                         l.onDone("horloge du téléphone")
                     }
                     web != null -> {
+                        prefs.tally("$GEMMA + internet")
                         main.post { setMode(NeuronView.State.THINKING, "Recherche sur internet…") }
                         val results = WebSearch.search(web, wiki = WebSearch.wantsWikipedia(text))
                         lastWeb = results.filter { it.text.isNotBlank() }
@@ -964,6 +987,7 @@ class MainActivity : Activity(), VoiceIn.Listener, VoiceOut.Listener, AudioCaptu
                         }
                     }
                     lastLibrary != null && Router.isMoreDetails(text) -> {
+                        prefs.tally("$GEMMA + fiches")
                         val (q, first) = lastLibrary!!
                         val hits = (first + library.search(q, k = 6)).distinctBy { it.chunk.id }.take(6)
                         main.post {
@@ -975,6 +999,7 @@ class MainActivity : Activity(), VoiceIn.Listener, VoiceOut.Listener, AudioCaptu
                     }
                     Intents.libraryQuery(text) != null -> {
                         val q = Intents.libraryQuery(text)!!
+                        prefs.tally("$GEMMA + fiches")
                         val hits = library.search(q, k = 4).filter { !it.chunk.source.startsWith("chat:") }
                         NoxLog.i("RAG", "Fiches demandées (« $q ») : ${hits.size} trouvée(s)" + hits.joinToString("") { " | ${it.chunk.title.take(30)}" })
                         main.post {
@@ -997,6 +1022,7 @@ class MainActivity : Activity(), VoiceIn.Listener, VoiceOut.Listener, AudioCaptu
                         val hits = library.search(text, k = 4, strict = true)
                         val answer = Router.directAnswer(hits)
                         if (answer == null) toModel() else main.post {
+                            prefs.tally("$WITHOUT_GEMMA fiches")
                             routing = false
                             lastLibrary = text to hits
                             NoxLog.p("RAG", "Réponse directe depuis la bibliothèque en ${clock.ms()} ms : ${hits.first().chunk.title.take(40)}")
@@ -1552,6 +1578,8 @@ class MainActivity : Activity(), VoiceIn.Listener, VoiceOut.Listener, AudioCaptu
     companion object {
         /** Marque des réponses tirées directement de la bibliothèque (ligne de stats). */
         const val LIBRARY_ANSWER = "bibliothèque"
+        const val GEMMA = "Gemma"
+        const val WITHOUT_GEMMA = "sans Gemma ·"
         /** Durée de l'écran de démarrage (un toucher le passe). */
         /** Une question sur « la photo » reste rattachée à la dernière image pendant 10 minutes. */
         private const val PHOTO_FOLLOW_MS = 10 * 60_000L

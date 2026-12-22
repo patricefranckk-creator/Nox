@@ -70,6 +70,40 @@ object Briefing {
         return "Météo à ${place.optString("name", city)} : $sky, de $min à $max degrés.$now$umbrella"
     }
 
+    /**
+     * Météo demandée (« Va-t-il pleuvoir à Lescar demain ? ») : prévision Open-Meteo du jour visé, réponse
+     * exacte sans le modèle. Ville absente : celle du point du matin. null si le réseau ou la ville manque.
+     */
+    fun forecast(ask: Experts.WeatherAsk): String? {
+        val name = ask.city ?: Nox.prefs.briefCity.ifBlank { "Pau" }
+        val geo = JSONObject(get("https://geocoding-api.open-meteo.com/v1/search?count=10&language=fr&name=" + URLEncoder.encode(name, "UTF-8")))
+        val place = pickPlace(geo.optJSONArray("results"), name) ?: return null
+        val lat = place.getDouble("latitude"); val lon = place.getDouble("longitude")
+        val w = JSONObject(get("https://api.open-meteo.com/v1/forecast?latitude=$lat&longitude=$lon" +
+            "&current=temperature_2m,weather_code&daily=temperature_2m_min,temperature_2m_max,precipitation_probability_max,weather_code" +
+            "&timezone=auto&forecast_days=${ask.day + 1}"))
+        val d = w.optJSONObject("daily") ?: return null
+        val i = ask.day
+        val min = d.getJSONArray("temperature_2m_min").optDouble(i).takeIf { !it.isNaN() }?.toInt() ?: return null
+        val max = d.getJSONArray("temperature_2m_max").optDouble(i).takeIf { !it.isNaN() }?.toInt() ?: return null
+        val rain = d.optJSONArray("precipitation_probability_max")?.optInt(i, -1) ?: -1
+        val sky = sky(d.getJSONArray("weather_code").optInt(i))
+        val city = place.optString("name", name)
+        val day = d.optJSONArray("time")?.optString(i)?.let { iso ->
+            SimpleDateFormat("yyyy-MM-dd", Locale.ROOT).parse(iso)?.let { SimpleDateFormat("EEEE d MMMM", Locale.FRANCE).format(it) }
+        }
+        val whenLabel = when (i) { 0 -> "Aujourd'hui"; 1 -> "Demain"; 2 -> "Après-demain"; else -> day?.replaceFirstChar { it.uppercase() } ?: "Ce jour-là" }
+        val now = if (i == 0) w.optJSONObject("current")?.optDouble("temperature_2m")?.takeIf { !it.isNaN() }?.let { " Il fait ${it.toInt()} degrés en ce moment." } ?: "" else ""
+        val rainLine = when {
+            rain < 0 -> ""
+            ask.rain -> " ${when { rain >= 60 -> "Oui, sans doute"; rain >= 30 -> "Peut-être"; else -> "Peu probable" }} : $rain % de risque de pluie."
+            rain >= 60 -> " Prends un parapluie : $rain % de risque de pluie."
+            rain >= 30 -> " Risque de pluie : $rain %."
+            else -> ""
+        }
+        return "$whenLabel à $city : $sky, de $min à $max degrés.$now$rainLine"
+    }
+
     /** Nom exact d'abord (en France de préférence), puis une ville française, puis le premier résultat. */
     private fun pickPlace(results: org.json.JSONArray?, wanted: String): JSONObject? {
         if (results == null || results.length() == 0) return null

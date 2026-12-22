@@ -145,7 +145,11 @@ class Bench(private val a: MainActivity) {
         Case("applis", "Mets la playlist de Noël.", listOf(noLeak()), tool = "musique", args = "Noël" to "noel"),
         Case("applis", "Quels sont mes rendez-vous de demain ?", listOf(noLeak()), tool = "agenda", args = "lire" to "lire"),
 
-        Case("internet", "Quelle est la météo à Pau demain ?", listOf(noLeak()), tool = "internet", args = "Pau" to "pau"),
+        Case("internet", "Quelle est la météo à Pau demain ?", listOf(noLeak()), tool = "meteo"),
+        Case("spécialiste", "Quel jour de la semaine tombe le 14 juillet 2027 ?", listOf(has("mercredi", "mercredi"))),
+        Case("spécialiste", "Combien font 5 miles en kilomètres ?", listOf(has("8,05 km", "8[,.]0[45]"))),
+        Case("spécialiste", "Convertis 30 degrés Celsius en Fahrenheit.", listOf(has("86 °F", "\\b86\\b"))),
+        Case("spécialiste", "Dans combien de jours est Noël ?", listOf(has("un nombre de jours", "\\d+ jours?|aujourd'hui|demain"))),
         Case("internet", "Quelles sont les dernières actualités sur la conquête spatiale ?", listOf(noLeak()), tool = "internet", args = "espace" to "spatial|espace"),
         Case("internet", "Trouve sur Wikipédia la hauteur de la tour Eiffel.", listOf(noLeak()), tool = "internet", args = "tour Eiffel" to "eiffel"),
 
@@ -421,6 +425,7 @@ class Bench(private val a: MainActivity) {
      */
     private fun shortcut(q: String): String? {
         val hour = java.util.Calendar.getInstance().get(java.util.Calendar.HOUR_OF_DAY)
+        if (Experts.weather(q) != null) return "meteo"
         Intents.detect(q, hour)?.kind?.let { k -> return when (k) { Intents.REMEMBER -> "memoire"; else -> "phrase spéciale « $k »" } }
         if (Cloud.imageRequest(q) != null) return "dessin"
         if (Router.timeAnswer(q) != null) return "heure_date"
@@ -431,6 +436,13 @@ class Bench(private val a: MainActivity) {
     }
 
     private fun ask(engine: LlmEngine, skills: Skills, c: Case): Result {
+        // spécialiste exact (dates, conversions) : sa réponse passe les mêmes vérifications que celle de Gemma
+        if (c.image == null && !c.bare) Experts.answer(c.q)?.let { ex ->
+            val failed = c.checks.filter { !it.ok(ex.text) }.map { it.label } + common(c, ex.text) +
+                listOfNotNull(c.tool?.let { "pris en charge avant Gemma par le spécialiste « ${ex.label} » (attendu l'outil $it)" })
+            NoxLog.i("BANC", "${if (failed.isEmpty()) "✓" else "✗"} ${c.q.take(60)} · spécialiste ${ex.label}")
+            return Result(c, "${ex.text}\n(spécialiste ${ex.label}, sans Gemma)", failed.isEmpty(), false, failed, 0, 0, listOf("${ex.label}(…)"))
+        }
         if (c.image == null && !c.bare) shortcut(c.q)?.let { by ->
             val ok = by == c.tool
             val failed = if (ok) emptyList() else listOf("pris en charge avant Gemma par « $by » (attendu ${c.tool?.let { "l'outil $it" } ?: "une réponse de Gemma"})")

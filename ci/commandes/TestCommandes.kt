@@ -65,5 +65,6 @@ fun main() {
     println("${cases.size - bad}/${cases.size} corrects")
     bad += testIntents()
     bad += testResources()
+    bad += testExperts()
     if (bad > 0) kotlin.system.exitProcess(1)
 }

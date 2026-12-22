@@ -127,6 +127,7 @@ class Diagnostic(private val a: MainActivity) {
             "Moteur" to ::engine,
             "Génération (test réel)" to ::generation,
             "Calculatrice" to ::math,
+            "Spécialistes sans Gemma" to ::experts,
             "Aiguillage des messages" to ::router,
             "Commandes internet" to ::webCommands,
             "Bibliothèque" to ::library,
@@ -356,6 +357,29 @@ class Diagnostic(private val a: MainActivity) {
         digitsOk = missing.isEmpty()
         c.line("Recopie de chiffres : « ${got.take(120)} » → ${if (missing.isEmpty()) "fidèle" else "abîmée (${missing.joinToString()})"}")
         if (missing.isNotEmpty()) c.warn("Gemma abîme des chiffres en recopiant")
+    }
+
+    /** Spécialistes : quelques réponses exactes, puis la part des questions traitées sans Gemma depuis le début du compteur. */
+    private fun experts(c: Check) {
+        val cases = listOf("Si demain c'est samedi, quel jour était-on hier ?" to "jeudi", "Combien font 5 miles en kilomètres ?" to "8,05",
+            "Convertis 30 degrés en fahrenheit" to "86", "2028 est-elle bissextile ?" to "Oui")
+        var ok = 0
+        for ((q, want) in cases) {
+            val got = Experts.answer(q)?.text
+            val good = got?.contains(want) == true
+            if (good) ok++ else c.fail("« $q » : ${got ?: "non reconnu"}")
+            c.line("${if (good) "✓" else "✗"} $q → ${got ?: "non reconnu"}")
+        }
+        c.line("Météo reconnue : « Va-t-il pleuvoir à Lescar demain ? » → ${Experts.weather("Va-t-il pleuvoir à Lescar demain ?") ?: "non"}")
+        val t = Nox.prefs.tallies()
+        val total = t.values.sum()
+        val without = t.filterKeys { it.startsWith(MainActivity.WITHOUT_GEMMA) }.values.sum()
+        if (total == 0) c.line("Compteur des réponses : encore vide")
+        else {
+            c.line("Réponses depuis le début du compteur : $total · sans Gemma ${without * 100 / total} % ($without)")
+            t.entries.sortedByDescending { it.value }.forEach { (k, v) -> c.line("  $k : $v (${v * 100 / total} %)") }
+        }
+        c.summary = "$ok/${cases.size} justes" + if (total > 0) " · ${without * 100 / total} % des réponses sans Gemma" else ""
     }
 
     private fun math(c: Check) {
