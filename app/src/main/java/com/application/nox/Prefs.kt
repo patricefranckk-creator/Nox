@@ -155,6 +155,11 @@ class Prefs(ctx: Context) {
         set(v) = sp.edit().putString("local_image_model", v).apply()
 
     /** Bulle Nox flottante par-dessus les autres applis quand Nox passe en arrière-plan. */
+    /** Duo GGUF : un petit modèle de la même famille propose des jetons au grand (décodage spéculatif). */
+    var duo: Boolean
+        get() = sp.getBoolean("duo", false)
+        set(v) = sp.edit().putBoolean("duo", v).apply()
+
     var bubble: Boolean
         get() = sp.getBoolean("bubble", true)
         set(v) = sp.edit().putBoolean("bubble", v).apply()

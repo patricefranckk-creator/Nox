@@ -59,4 +59,13 @@ object GgufNative {
     external fun nativeSetThreads(gen: Int, batch: Int): Boolean
     /** Numéros des cœurs rapides, à donner avant [nativeLoad]. */
     external fun nativeSetFastCores(cores: IntArray)
+
+    /**
+     * Duo (décodage spéculatif) : charge le petit modèle de la même famille, qui propose des jetons au grand.
+     * À appeler après [nativeLoad]. false : illisible, mémoire insuffisante ou découpage du texte différent.
+     */
+    external fun nativeLoadDraft(path: String): Boolean
+    external fun nativeUnloadDraft()
+    /** Duo : [jetons proposés, jetons gardés] pendant le dernier tour. */
+    external fun nativeDraftStats(): IntArray
 }

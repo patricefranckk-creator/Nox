@@ -5,13 +5,18 @@
 //  - à chaque tour, Kotlin renvoie toute la conversation mise en forme ; seuls les jetons
 //    qui diffèrent de ceux déjà en cache sont relus (préfixe commun), le reste est gratuit ;
 //  - lots de 512 jetons : dans Lia, sur ce même Honor, un lot plus court juste après un lot
-//    plein faisait planter ggml ; 512 couvre presque toujours un tour en un seul lot.
+//    plein faisait planter ggml ; 512 couvre presque toujours un tour en un seul lot ;
+//  - duo (décodage spéculatif) : un petit modèle de la même famille propose quelques jetons, le
+//    grand les vérifie d'un seul passage et garde ceux qu'il aurait écrits lui-même.
 
 #include <jni.h>
 #include <android/log.h>
 #include <algorithm>
 #include <atomic>
 #include <chrono>
+#include <cmath>
+#include <cstring>
+#include <deque>
 #include <mutex>
 #include <string>
 #include <vector>
@@ -29,6 +34,9 @@
 namespace {
 
 constexpr int kBatchSize = 512;
+// Duo : jetons proposés par tour de vérification, et confiance minimale du petit modèle pour continuer.
+constexpr int kDraftMax = 6;
+constexpr float kDraftMinProb = 0.6f;
 
 std::mutex g_init_mutex;
 bool g_inited = false;
@@ -52,6 +60,18 @@ common_sampler *g_sampler = nullptr;
 llama_pos g_pos = 0;
 llama_pos g_stop_pos = 0;
 std::string g_pending_utf8;
+
+// Petit modèle du duo, avec son propre cache, tenu égal à celui du grand avant chaque proposition.
+llama_model *g_dmodel = nullptr;
+llama_context *g_dctx = nullptr;
+llama_batch g_dbatch{};
+std::vector<llama_token> g_dcached;
+// Jetons validés pas encore rendus, jeton choisi par le grand pas encore lu, fin de réponse vue.
+std::deque<llama_token> g_out;
+llama_token g_next = -1;
+bool g_done = false;
+int g_drafted = 0;
+int g_accepted = 0;
 
 void log_cb(enum ggml_log_level level, const char *text, void *) {
     if (level == GGML_LOG_LEVEL_ERROR) __android_log_write(ANDROID_LOG_ERROR, LOG_TAG, text);
@@ -100,6 +120,7 @@ bool valid_utf8(const std::string &s) {
 
 void free_pools() {
     if (g_ctx) llama_detach_threadpool(g_ctx);
+    if (g_dctx) llama_detach_threadpool(g_dctx);
     auto *dev = ggml_backend_dev_by_type(GGML_BACKEND_DEVICE_TYPE_CPU);
     auto *reg = dev ? ggml_backend_dev_backend_reg(dev) : nullptr;
     auto *free_fn = reg ? (decltype(ggml_threadpool_free) *) ggml_backend_reg_get_proc_address(reg, "ggml_threadpool_free") : nullptr;
@@ -142,16 +163,33 @@ bool use_threads(int gen, int batch) {
     g_pool = new_fn(&tp);
     if (!g_pool) { free_pools(); llama_set_n_threads(g_ctx, gen, batch); return false; }
     llama_attach_threadpool(g_ctx, g_pool, g_pool_batch);
+    // les deux modèles du duo calculent l'un après l'autre : mêmes réserves de fils
+    if (g_dctx) {
+        llama_set_n_threads(g_dctx, gen, batch);
+        llama_attach_threadpool(g_dctx, g_pool, g_pool_batch);
+    }
     return true;
 }
 
 void free_turn() {
     if (g_sampler) { common_sampler_free(g_sampler); g_sampler = nullptr; }
     g_pending_utf8.clear();
+    g_out.clear();
+    g_next = -1;
+    g_done = false;
+}
+
+void free_draft() {
+    if (g_dctx) llama_detach_threadpool(g_dctx);
+    if (g_dbatch.token != nullptr) { llama_batch_free(g_dbatch); g_dbatch = {}; }
+    if (g_dctx) { llama_free(g_dctx); g_dctx = nullptr; }
+    if (g_dmodel) { llama_model_free(g_dmodel); g_dmodel = nullptr; }
+    g_dcached.clear();
 }
 
 void free_all() {
     free_turn();
+    free_draft();
     if (g_batch.token != nullptr) { llama_batch_free(g_batch); g_batch = {}; }
     free_pools();
     if (g_ctx) { llama_free(g_ctx); g_ctx = nullptr; }
@@ -270,43 +308,152 @@ Java_com_application_nox_gguf_GgufNative_nativeCountTokens(JNIEnv *env, jobject,
     return (jint) common_tokenize(g_ctx, jstr(env, jprompt), true, true).size();
 }
 
-// Met le cache KV à jour pour [tokens] : garde le début déjà lu, relit le reste.
+// Met le cache KV de [ctx] à jour pour [tokens] : garde le début déjà lu ([cached]), relit le reste.
 // Renvoie le nombre de jetons repris, -1 si llama.cpp refuse la lecture (cache vidé), -3 si arrêt demandé.
-int read_tokens(std::vector<llama_token> &tokens, bool need_logits) {
+int sync_cache(llama_context *ctx, llama_batch &batch, std::vector<llama_token> &cached,
+               const std::vector<llama_token> &tokens, bool need_logits) {
     size_t common = 0;
-    const size_t max_common = std::min(g_cached.size(), tokens.size());
-    while (common < max_common && g_cached[common] == tokens[common]) common++;
+    const size_t max_common = std::min(cached.size(), tokens.size());
+    while (common < max_common && cached[common] == tokens[common]) common++;
     if (need_logits && !tokens.empty() && common == tokens.size()) common = tokens.size() - 1;
-    if (common < g_cached.size()) {
-        if (!llama_memory_seq_rm(llama_get_memory(g_ctx), 0, (llama_pos) common, -1)) {
-            llama_memory_seq_rm(llama_get_memory(g_ctx), 0, 0, -1);
+    if (common < cached.size()) {
+        if (!llama_memory_seq_rm(llama_get_memory(ctx), 0, (llama_pos) common, -1)) {
+            llama_memory_seq_rm(llama_get_memory(ctx), 0, 0, -1);
             common = 0;
         }
     }
     for (int i = (int) common; i < (int) tokens.size(); i += kBatchSize) {
         const int n = std::min(kBatchSize, (int) tokens.size() - i);
-        common_batch_clear(g_batch);
+        common_batch_clear(batch);
         for (int j = 0; j < n; j++) {
-            common_batch_add(g_batch, tokens[i + j], i + j, {0}, need_logits && i + j == (int) tokens.size() - 1);
+            common_batch_add(batch, tokens[i + j], i + j, {0}, need_logits && i + j == (int) tokens.size() - 1);
         }
-        const int rc = llama_decode(g_ctx, g_batch);
+        const int rc = llama_decode(ctx, batch);
         if (rc == 2) {
             // arrêt demandé : on garde ce qui a été lu jusque-là, le tour suivant reprendra d'ici
-            llama_memory_seq_rm(llama_get_memory(g_ctx), 0, i, -1);
-            g_cached.assign(tokens.begin(), tokens.begin() + i);
-            g_pos = (llama_pos) g_cached.size();
+            llama_memory_seq_rm(llama_get_memory(ctx), 0, i, -1);
+            cached.assign(tokens.begin(), tokens.begin() + i);
             return -3;
         }
         if (rc != 0) {
             LOGe("lecture du prompt impossible au jeton %d", i);
-            llama_memory_seq_rm(llama_get_memory(g_ctx), 0, 0, -1);
-            g_cached.clear();
+            llama_memory_seq_rm(llama_get_memory(ctx), 0, 0, -1);
+            cached.clear();
             return -1;
         }
     }
-    g_cached = tokens;
-    g_pos = (llama_pos) g_cached.size();
+    cached = tokens;
     return (int) common;
+}
+
+int read_tokens(const std::vector<llama_token> &tokens, bool need_logits) {
+    const int r = sync_cache(g_ctx, g_batch, g_cached, tokens, need_logits);
+    g_pos = (llama_pos) g_cached.size();
+    return r;
+}
+
+// Le petit modèle peut-il proposer des jetons au grand ? Même découpage du texte exigé.
+bool same_vocab(const llama_model *a, const llama_model *b) {
+    const llama_vocab *va = llama_model_get_vocab(a);
+    const llama_vocab *vb = llama_model_get_vocab(b);
+    if (llama_vocab_type(va) != llama_vocab_type(vb)) return false;
+    if (llama_vocab_bos(va) != llama_vocab_bos(vb) || llama_vocab_eos(va) != llama_vocab_eos(vb)) return false;
+    const int na = llama_vocab_n_tokens(va), nb = llama_vocab_n_tokens(vb);
+    if (std::abs(na - nb) > 128) return false;
+    for (int i = 5; i < std::min(na, nb); i += 97) {
+        if (std::strcmp(llama_vocab_get_text(va, i), llama_vocab_get_text(vb, i)) != 0) return false;
+    }
+    return true;
+}
+
+// Jeton le plus probable du petit modèle après son dernier calcul, et sa probabilité.
+llama_token draft_best(float &prob) {
+    const float *logits = llama_get_logits_ith(g_dctx, -1);
+    const int n = llama_vocab_n_tokens(llama_model_get_vocab(g_dmodel));
+    int best = 0;
+    for (int i = 1; i < n; i++) if (logits[i] > logits[best]) best = i;
+    double sum = 0.0;
+    for (int i = 0; i < n; i++) sum += std::exp((double) (logits[i] - logits[best]));
+    prob = (float) (1.0 / sum);
+    return best;
+}
+
+bool decode_one(llama_context *ctx, llama_batch &batch, llama_token tok, llama_pos pos) {
+    common_batch_clear(batch);
+    common_batch_add(batch, tok, pos, {0}, true);
+    return llama_decode(ctx, batch) == 0;
+}
+
+// Le petit modèle propose jusqu'à [room] jetons après [tok0]. Son cache doit valoir g_cached avant l'appel.
+std::vector<llama_token> draft_after(llama_token tok0, int room) {
+    std::vector<llama_token> draft;
+    if (!g_dctx || room <= 0) return draft;
+    if (sync_cache(g_dctx, g_dbatch, g_dcached, g_cached, false) < 0) return draft;
+    llama_pos pos = g_pos;
+    if (!decode_one(g_dctx, g_dbatch, tok0, pos)) { llama_memory_seq_rm(llama_get_memory(g_dctx), 0, pos, -1); return draft; }
+    g_dcached.push_back(tok0);
+    const llama_vocab *vocab = llama_model_get_vocab(g_dmodel);
+    while ((int) draft.size() < std::min(kDraftMax, room)) {
+        float prob = 0.f;
+        const llama_token d = draft_best(prob);
+        if (prob < kDraftMinProb || llama_vocab_is_eog(vocab, d)) break;
+        draft.push_back(d);
+        if ((int) draft.size() == std::min(kDraftMax, room)) break;
+        pos++;
+        if (!decode_one(g_dctx, g_dbatch, d, pos)) { llama_memory_seq_rm(llama_get_memory(g_dctx), 0, pos, -1); break; }
+        g_dcached.push_back(d);
+    }
+    return draft;
+}
+
+// Une étape d'écriture : un jeton seul, ou, en duo, le jeton du grand suivi des propositions qu'il valide.
+// false : arrêt demandé ou erreur (le cache reste égal à g_cached).
+bool step() {
+    const llama_vocab *vocab = llama_model_get_vocab(g_model);
+    llama_token tok0 = g_next;
+    g_next = -1;
+    if (tok0 < 0) {
+        tok0 = common_sampler_sample(g_sampler, g_ctx, -1);
+        common_sampler_accept(g_sampler, tok0, true);
+    }
+    if (llama_vocab_is_eog(vocab, tok0)) { g_done = true; return true; }
+    const int room = (int) (g_stop_pos - g_pos) - 1;
+    std::vector<llama_token> draft = draft_after(tok0, room);
+    common_batch_clear(g_batch);
+    common_batch_add(g_batch, tok0, g_pos, {0}, true);
+    for (size_t j = 0; j < draft.size(); j++) common_batch_add(g_batch, draft[j], g_pos + 1 + (llama_pos) j, {0}, true);
+    if (llama_decode(g_ctx, g_batch) != 0) {
+        llama_memory_seq_rm(llama_get_memory(g_ctx), 0, g_pos, -1);
+        if (!g_abort) LOGe("génération impossible à la position %d", (int) g_pos);
+        return false;
+    }
+    std::vector<llama_token> kept{tok0};
+    if (!draft.empty()) {
+        // jetons du grand à chaque position : identiques aux propositions tant qu'il est d'accord, puis le sien
+        const std::vector<llama_token> ids = common_sampler_sample_and_accept_n(g_sampler, g_ctx, draft);
+        kept.insert(kept.end(), ids.begin(), ids.end() - 1);
+        g_next = ids.back();
+        g_drafted += (int) draft.size();
+        g_accepted += (int) ids.size() - 1;
+        llama_memory_seq_rm(llama_get_memory(g_ctx), 0, g_pos + (llama_pos) kept.size(), -1);
+    }
+    for (llama_token t : kept) {
+        if (llama_vocab_is_eog(vocab, t)) { g_done = true; break; }
+        g_cached.push_back(t);
+        g_out.push_back(t);
+        g_pos++;
+    }
+    if (g_done) llama_memory_seq_rm(llama_get_memory(g_ctx), 0, g_pos, -1);
+    if (g_dctx) {
+        // le petit modèle ne garde que ce que le grand a validé
+        size_t keep = 0;
+        while (keep < g_dcached.size() && keep < g_cached.size() && g_dcached[keep] == g_cached[keep]) keep++;
+        if (keep < g_dcached.size()) {
+            llama_memory_seq_rm(llama_get_memory(g_dctx), 0, (llama_pos) keep, -1);
+            g_dcached.resize(keep);
+        }
+    }
+    return true;
 }
 
 // 0 : prêt à générer · -1 : erreur · -2 : le texte dépasse la mémoire de travail · -3 : arrêt demandé.
@@ -322,6 +469,8 @@ Java_com_application_nox_gguf_GgufNative_nativeStart(JNIEnv *env, jobject, jstri
     const int common = read_tokens(tokens, true);
     if (common < 0) return common;
     g_reused = common;
+    g_drafted = 0;
+    g_accepted = 0;
     g_stop_pos = std::min(g_pos + std::max(1, (int) maxTokens), (llama_pos) (n_ctx - 1));
 
     common_params_sampling sp;
@@ -340,20 +489,13 @@ Java_com_application_nox_gguf_GgufNative_nativeStart(JNIEnv *env, jobject, jstri
 // Morceau de texte suivant ; "" si un caractère accentué attend son octet suivant ; null à la fin.
 extern "C" JNIEXPORT jstring JNICALL
 Java_com_application_nox_gguf_GgufNative_nativeNext(JNIEnv *env, jobject) {
-    if (!g_ctx || !g_sampler || g_pos >= g_stop_pos) return nullptr;
-    const llama_token tok = common_sampler_sample(g_sampler, g_ctx, -1);
-    common_sampler_accept(g_sampler, tok, true);
-    if (llama_vocab_is_eog(llama_model_get_vocab(g_model), tok)) return nullptr;
-    common_batch_clear(g_batch);
-    common_batch_add(g_batch, tok, g_pos, {0}, true);
-    if (llama_decode(g_ctx, g_batch) != 0) {
-        // arrêt ou erreur : le cache doit rester exactement égal à g_cached
-        llama_memory_seq_rm(llama_get_memory(g_ctx), 0, g_pos, -1);
-        if (!g_abort) LOGe("génération impossible à la position %d", (int) g_pos);
-        return nullptr;
+    if (!g_ctx || !g_sampler) return nullptr;
+    while (g_out.empty()) {
+        if (g_done || g_pos >= g_stop_pos || g_abort) return nullptr;
+        if (!step()) return nullptr;
     }
-    g_pos++;
-    g_cached.push_back(tok);
+    const llama_token tok = g_out.front();
+    g_out.pop_front();
     g_pending_utf8 += common_token_to_piece(g_ctx, tok);
     if (!valid_utf8(g_pending_utf8)) return env->NewStringUTF("");
     jstring out = env->NewStringUTF(g_pending_utf8.c_str());
@@ -377,6 +519,50 @@ Java_com_application_nox_gguf_GgufNative_nativeReusedTokens(JNIEnv *, jobject) {
     return g_reused;
 }
 
+// Duo : jetons proposés par le petit modèle et jetons gardés par le grand pendant le dernier tour.
+extern "C" JNIEXPORT jintArray JNICALL
+Java_com_application_nox_gguf_GgufNative_nativeDraftStats(JNIEnv *env, jobject) {
+    jint out[2] = { (jint) g_drafted, (jint) g_accepted };
+    jintArray arr = env->NewIntArray(2);
+    env->SetIntArrayRegion(arr, 0, 2, out);
+    return arr;
+}
+
+// Charge le petit modèle du duo, à côté du grand déjà chargé. false : fichier illisible, mémoire
+// insuffisante ou découpage du texte différent (les deux modèles doivent être de la même famille).
+extern "C" JNIEXPORT jboolean JNICALL
+Java_com_application_nox_gguf_GgufNative_nativeLoadDraft(JNIEnv *env, jobject, jstring jpath) {
+    if (!g_model || !g_ctx) return JNI_FALSE;
+    free_draft();
+    const std::string path = jstr(env, jpath);
+    llama_model_params mp = llama_model_default_params();
+    mp.n_gpu_layers = 0;
+    g_dmodel = llama_model_load_from_file(path.c_str(), mp);
+    if (!g_dmodel) { LOGe("duo : petit modèle illisible : %s", path.c_str()); return JNI_FALSE; }
+    if (!same_vocab(g_model, g_dmodel)) { LOGe("duo : les deux modèles ne découpent pas le texte pareil"); free_draft(); return JNI_FALSE; }
+    llama_context_params cp = llama_context_default_params();
+    cp.n_ctx = llama_n_ctx(g_ctx);
+    cp.n_batch = kBatchSize;
+    cp.n_ubatch = kBatchSize;
+    cp.abort_callback = [](void *) { return g_abort.load(); };
+    cp.abort_callback_data = nullptr;
+    cp.flash_attn_type = LLAMA_FLASH_ATTN_TYPE_ENABLED;
+    cp.type_k = GGML_TYPE_Q8_0;
+    cp.type_v = GGML_TYPE_Q8_0;
+    g_dctx = llama_init_from_model(g_dmodel, cp);
+    if (!g_dctx) { LOGe("duo : mémoire de travail du petit modèle impossible"); free_draft(); return JNI_FALSE; }
+    g_dbatch = llama_batch_init(kBatchSize, 0, 1);
+    llama_set_n_threads(g_dctx, llama_n_threads(g_ctx), llama_n_threads_batch(g_ctx));
+    if (g_pool) llama_attach_threadpool(g_dctx, g_pool, g_pool_batch);
+    LOGi("duo prêt : %s", path.c_str());
+    return JNI_TRUE;
+}
+
+extern "C" JNIEXPORT void JNICALL
+Java_com_application_nox_gguf_GgufNative_nativeUnloadDraft(JNIEnv *, jobject) {
+    free_draft();
+}
+
 // Lit d'avance [prefix] (consigne + conversation jusqu'au prochain message) pendant que l'utilisateur
 // lit ou écrit : le tour suivant n'aura plus que son propre message à lire. Renvoie les jetons relus, ou -1.
 extern "C" JNIEXPORT jint JNICALL
@@ -387,6 +573,7 @@ Java_com_application_nox_gguf_GgufNative_nativePrefill(JNIEnv *env, jobject, jst
     auto tokens = common_tokenize(g_ctx, jstr(env, jprefix), true, true);
     if ((int) tokens.size() + 16 > (int) llama_n_ctx(g_ctx)) return -1;
     const int common = read_tokens(tokens, false);
+    if (common >= 0 && g_dctx) sync_cache(g_dctx, g_dbatch, g_dcached, tokens, false);
     return common < 0 ? -1 : (int) tokens.size() - common;
 }
 

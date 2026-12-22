@@ -63,6 +63,8 @@ class LlmEngine(
     @Volatile var ready = false; private set
 
     var backendLabel = ""; private set
+    /** Duo GGUF actif : le petit modèle propose, le grand vérifie. */
+    var duoActive = false; private set
     var modelLabel = ""; private set
     /** Le modèle chargé accepte l'audio (écoute native possible). */
     var audioReady = false; private set
@@ -707,6 +709,7 @@ class LlmEngine(
         engine = null
         if (gguf) {
             try { GgufNative.nativeUnload() } catch (_: Throwable) {}
+            duoActive = false
             gguf = false
             ggufTurns.clear()
         }
@@ -747,6 +750,16 @@ class LlmEngine(
             post { onResult(false, "Impossible de charger ${file.name} : fichier GGUF abîmé, architecture inconnue de llama.cpp ou mémoire insuffisante.") }
             return
         }
+        duoActive = false
+        val partner = if (prefs.duo && !stream) store.duoPartnerFor(file) else null
+        if (prefs.duo && partner == null) NoxLog.i("MOTEUR", "Duo demandé mais pas de petit modèle installé pour ${file.name} : modèle seul")
+        if (partner != null) {
+            post { onStatus("Duo : chargement de ${partner.nameWithoutExtension}…") }
+            val t0 = System.currentTimeMillis()
+            duoActive = try { GgufNative.nativeLoadDraft(partner.absolutePath) } catch (t: Throwable) { NoxLog.e("MOTEUR", "Duo", t); false }
+            if (duoActive) NoxLog.p("MOTEUR", "Duo prêt en ${System.currentTimeMillis() - t0} ms : ${partner.name} propose, ${file.name} vérifie · ${NoxLog.memSnapshot()}")
+            else NoxLog.w("MOTEUR", "Duo refusé (mémoire ou famille différente) : ${file.name} seul")
+        }
         if (stream) {
             // mesurer les fils relirait des Go depuis le stockage : tous les cœurs rapides, sans essai
             val pinned = GgufNative.nativeSetThreads(threads, threads)
@@ -758,7 +771,7 @@ class LlmEngine(
         visionReady = false
         toolsCapable = false
         skillsActive = false
-        backendLabel = "CPU·GGUF"
+        backendLabel = if (duoActive) "CPU·GGUF·duo" else "CPU·GGUF"
         ggufNewConversation(history)
         NoxLog.p("MOTEUR", "Chargement total ${loadClock.ms()} ms · ${NoxLog.memSnapshot()}")
         ready = true
@@ -909,6 +922,10 @@ class LlmEngine(
         } finally {
             GgufNative.nativeEnd()
         }
+        val duoNote = if (duoActive) GgufNative.nativeDraftStats().let { (proposed, kept) ->
+            NoxLog.i("GEN", "Duo : $kept jetons gardés sur $proposed proposés par le petit modèle")
+            if (proposed > 0) " · duo ${kept * 100 / proposed} % gardés" else ""
+        } else ""
         if (stopRequested) NoxLog.i("GEN", "Génération interrompue après $chars caractères")
         suggest?.let { sf ->
             sf.flushVisible().let { rest -> if (rest.isNotEmpty()) { reply.append(rest); chars += rest.length; post { l.onChunk(rest) } } }
@@ -922,7 +939,7 @@ class LlmEngine(
         inference?.release()
         val stats = stats(t0, tFirst, chars)
         record(mode, t0, tFirst, chars)
-        post { l.onDone(if (stopRequested) "interrompu" else stats) }
+        post { l.onDone(if (stopRequested) "interrompu" else stats + duoNote) }
         ggufWarm()
     }
 

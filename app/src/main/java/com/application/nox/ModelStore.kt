@@ -35,6 +35,8 @@ class ModelStore(private val ctx: Context) {
         val alsoFiles: List<String> = emptyList(),
         /** Fiche technique affichée dans la page des modèles. */
         val sheet: Sheet? = null,
+        /** Duo : identifiant du petit modèle de la même famille qui peut lui proposer des jetons. */
+        val duoWith: String? = null,
     )
 
     /** Fiche technique en langage simple : vitesses mesurées sur le téléphone quand c'est écrit, sinon estimées. */
@@ -110,6 +112,7 @@ class ModelStore(private val ctx: Context) {
             2_375_772_704L,
             "Sans censure, bon français, plus lent que Gemma (CPU).",
             alsoFiles = listOf("mlabonne_Qwen3-4B-abliterated-Q4_K_M.gguf"),
+            duoWith = DUO_DRAFT,
             sheet = Sheet("4 milliards de paramètres", DENSE, "4 bits (Q4_0)", "≈ 2,8 Go", "≈ 5 à 7 jetons/s (estimé)", TEXT_ONLY, "bon"),
         ),
         Spec(
@@ -128,6 +131,7 @@ class ModelStore(private val ctx: Context) {
             2_375_773_664L,
             "Réentraîné pour obéir sans moraliser, puis débridé.",
             alsoFiles = listOf("Josiefied-Qwen3-4B-abliterated-v2.Q4_K_M.gguf"),
+            duoWith = DUO_DRAFT,
             sheet = Sheet("4 milliards de paramètres", DENSE, "4 bits (Q4_0)", "≈ 2,8 Go", "≈ 5 à 7 jetons/s (estimé)", TEXT_ONLY, "bon"),
         ),
         Spec(
@@ -198,6 +202,18 @@ class ModelStore(private val ctx: Context) {
 
     /** Fichiers en cours de téléchargement (catalogue + liens perso) : jamais proposés tant qu'incomplets. */
     fun downloadingFiles(): Set<String> = downloads.filterValues { it.dl.active }.keys.toSet()
+
+    fun specById(id: String): Spec? = (catalog + ggufSuggestions + moeSuggestions).firstOrNull { it.id == id }
+
+    /** Le duo conseillé : Qwen3 4B (vérifie) et Qwen3 1.7B (propose). */
+    fun duoMain(): Spec = specById(DUO_MAIN)!!
+    fun duoDraft(): Spec = specById(DUO_DRAFT)!!
+
+    /** Petit modèle installé qui peut accompagner [file] en duo, ou null. */
+    fun duoPartnerFor(file: File): File? {
+        val draft = specForFile(file.name)?.duoWith?.let { specById(it) } ?: return null
+        return fileFor(draft).takeIf { isInstalled(draft) && downloadOf(draft)?.active != true }
+    }
 
     fun totalRamBytes(): Long {
         val mi = ActivityManager.MemoryInfo()
@@ -447,6 +463,8 @@ class ModelStore(private val ctx: Context) {
     fun delete(f: File) = f.delete()
 
     companion object {
+        private const val DUO_MAIN = "qwen3-4b-abliterated"
+        private const val DUO_DRAFT = "qwen3-1.7b-abliterated"
         private const val GEMMA_SKILLS = "texte, outils, photos, voix"
         private const val TEXT_ONLY = "texte seul"
         private const val DENSE = "classique : tout le modèle sert à chaque mot"

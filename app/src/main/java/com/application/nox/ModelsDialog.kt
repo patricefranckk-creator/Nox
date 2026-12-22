@@ -70,6 +70,9 @@ class ModelsDialog(private val a: MainActivity) {
         body.addView(a.sectionTitle("Mémoire sémantique (bibliothèque)"))
         body.addView(card(store.embedSpec))
 
+        body.addView(a.sectionTitle("Duo Qwen3 · essai"))
+        body.addView(duoGuide())
+
         body.addView(a.sectionTitle("Sans censure · GGUF (llama.cpp)"))
         body.addView(a.text("Moteur llama.cpp : processeur seulement, texte seul (pas d'image, de voix ni d'outils). Ces modèles répondent sans filtre.", 12.5f, Ui.MUTED))
         store.ggufSuggestions.forEach { body.addView(card(it)) }
@@ -188,6 +191,65 @@ class ModelsDialog(private val a: MainActivity) {
             }
         }
         return box
+    }
+
+    /**
+     * Guide du duo en trois étapes : télécharger le Qwen3 4B, puis le Qwen3 1.7B, puis activer.
+     * Le petit devine les mots suivants, le grand les vérifie d'un seul passage : même réponse, plus vite.
+     */
+    private fun duoGuide(): View {
+        val main = store.duoMain()
+        val draft = store.duoDraft()
+        val box = cardBox(selected = a.prefs.duo && a.engine.duoActive)
+        box.addView(a.text("Le petit Qwen3 1.7B devine les mots suivants, le Qwen3 4B les vérifie d'un coup et garde ceux qu'il " +
+            "aurait écrits lui-même : la réponse est celle du 4B, en plus rapide quand le petit devine bien. " +
+            "Il faut les deux modèles (≈ 3,5 Go de stockage, ≈ 4,2 Go de RAM). Texte seul, comme tous les GGUF.", 13f, Ui.MUTED)
+            .apply { setPadding(0, 0, 0, a.dp(10)) })
+        box.addView(duoStep("1", main, "vérifie et écrit la réponse"))
+        box.addView(duoStep("2", draft, "propose les mots suivants"))
+        val ready = store.isInstalled(main) && store.isInstalled(draft)
+        val current = store.specForFile(File(a.prefs.modelPath).name)
+        val runningDuo = a.prefs.duo && a.engine.duoActive
+        box.addView(a.text("3  ·  Activer le duo", 14f, Ui.TEXT, bold = true).apply { setPadding(0, a.dp(10), 0, a.dp(6)) })
+        when {
+            runningDuo -> {
+                box.addView(a.text("✓ Duo actif : chaque réponse indique « duo … % gardés ». Lance le banc d'essai pour comparer avec le 4B seul.", 12.5f, Ui.CYAN)
+                    .apply { setPadding(0, 0, 0, a.dp(8)) })
+                box.addView(row(a.pillButton("Arrêter le duo", filled = false) { a.prefs.duo = false; dialog?.dismiss(); a.loadModel() }))
+            }
+            ready -> box.addView(row(a.pillButton(if (a.prefs.duo) "Relancer le duo" else "Activer le duo") {
+                a.prefs.duo = true
+                // un autre Qwen3 4B déjà actif (Josiefied) accepte aussi le petit modèle : on le garde
+                if (current?.duoWith != null) { dialog?.dismiss(); a.loadModel() } else use(store.fileFor(main))
+            }))
+            else -> box.addView(a.text("Télécharge d'abord les deux modèles ci-dessus.", 12.5f, Ui.MUTED))
+        }
+        return box
+    }
+
+    private fun duoStep(n: String, s: ModelStore.Spec, role: String): View {
+        val line = LinearLayout(a).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            setPadding(0, a.dp(4), 0, a.dp(4))
+        }
+        line.addView(a.text("$n  ·  ${s.title.substringBefore("  ")}\n$role", 14f, Ui.TEXT), LinearLayout.LayoutParams(0, -2, 1f))
+        val dl = store.downloadOf(s)
+        when {
+            store.isInstalled(s) && dl?.active != true -> line.addView(a.text("✓ installé", 13f, Ui.CYAN))
+            dl != null && dl.active -> {
+                val tot = dl.total.takeIf { it > 0 } ?: s.sizeBytes
+                line.addView(a.text("${(dl.got * 100 / tot).toInt()} %", 13f, Ui.MUTED))
+            }
+            else -> {
+                val already = store.partialBytes(s)
+                line.addView(a.pillButton("Télécharger · ${ModelStore.human(s.sizeBytes - already)}", filled = false) {
+                    if (store.freeSpaceBytes() < s.sizeBytes - already + 300_000_000L) a.toast("Espace insuffisant")
+                    else { store.download(s); render() }
+                }, LinearLayout.LayoutParams(-2, a.dp(40)))
+            }
+        }
+        return line
     }
 
     /** Fiche technique : une ligne par point, intitulé à gauche, valeur à droite. */
