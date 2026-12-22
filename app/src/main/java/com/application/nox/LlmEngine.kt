@@ -728,13 +728,15 @@ class LlmEngine(
         val threads = fastCores()
         val coreIds = fastCoreIds()
         try { GgufNative.nativeSetFastCores(coreIds.toIntArray()) } catch (t: Throwable) { NoxLog.w("MOTEUR", "Cœurs rapides non transmis", t) }
-        NoxLog.i("MOTEUR", "Moteur GGUF (llama.cpp) · module CPU ${GgufNative.cpuVariant} · $threads fils sur les cœurs ${coreIds.joinToString(",").ifEmpty { "?" }} · contexte demandé $ctxWanted")
+        val stream = file.length() > store.totalRamBytes() * STREAM_RAM_SHARE
+        NoxLog.i("MOTEUR", "Moteur GGUF (llama.cpp) · module CPU ${GgufNative.cpuVariant} · $threads fils sur les cœurs ${coreIds.joinToString(",").ifEmpty { "?" }} · contexte demandé $ctxWanted" +
+            if (stream) " · modèle plus gros que la mémoire : lu depuis le stockage" else "")
         var ok = false
         for (c in linkedSetOf(ctxWanted, 4096, 2048)) {
             if (c > ctxWanted) continue
-            post { onStatus("Démarrage llama.cpp (CPU, contexte $c)…") }
+            post { onStatus(if (stream) "Gros modèle : ouverture depuis le stockage (contexte $c)…" else "Démarrage llama.cpp (CPU, contexte $c)…") }
             val t0 = System.currentTimeMillis()
-            ok = try { GgufNative.nativeLoad(file.absolutePath, threads, c) } catch (t: Throwable) { NoxLog.e("MOTEUR", "llama.cpp", t); false }
+            ok = try { GgufNative.nativeLoad(file.absolutePath, threads, c, stream) } catch (t: Throwable) { NoxLog.e("MOTEUR", "llama.cpp", t); false }
             if (ok) {
                 NoxLog.p("MOTEUR", "Moteur GGUF prêt en ${System.currentTimeMillis() - t0} ms · ${GgufNative.nativeDescription()} · contexte ${GgufNative.nativeContextSize()}")
                 break
@@ -745,7 +747,11 @@ class LlmEngine(
             post { onResult(false, "Impossible de charger ${file.name} : fichier GGUF abîmé, architecture inconnue de llama.cpp ou mémoire insuffisante.") }
             return
         }
-        tuneThreads(file, onStatus)
+        if (stream) {
+            // mesurer les fils relirait des Go depuis le stockage : tous les cœurs rapides, sans essai
+            val pinned = GgufNative.nativeSetThreads(threads, threads)
+            NoxLog.i("MOTEUR", "GGUF lu depuis le stockage : $threads fils pour écrire et lire, sans réglage · ${pinLabel(pinned)}")
+        } else tuneThreads(file, onStatus)
         gguf = true
         ctxTokens = GgufNative.nativeContextSize()
         audioReady = false
@@ -926,6 +932,8 @@ class LlmEngine(
         const val CHARS_PER_TOKEN = 3.6
         /** Part de la mémoire de travail qu'on s'autorise à remplir (l'estimation caractères→jetons est approximative). */
         private const val USABLE = 0.78
+        /** Au-delà de cette part de la RAM, un GGUF est lu depuis le stockage plutôt que copié en mémoire. */
+        private const val STREAM_RAM_SHARE = 0.55
         /** Place gardée pour la réponse (≈ 350 jetons). */
         private const val ANSWER_RESERVE = 1300
         /** Au-delà de ce volume d'extraits, la conversation est allégée après la réponse. */

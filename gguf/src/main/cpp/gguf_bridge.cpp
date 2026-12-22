@@ -175,12 +175,15 @@ Java_com_application_nox_gguf_GgufNative_nativeInit(JNIEnv *env, jobject) {
 }
 
 extern "C" JNIEXPORT jboolean JNICALL
-Java_com_application_nox_gguf_GgufNative_nativeLoad(JNIEnv *env, jobject, jstring jpath, jint nThreads, jint nCtx) {
+Java_com_application_nox_gguf_GgufNative_nativeLoad(JNIEnv *env, jobject, jstring jpath, jint nThreads, jint nCtx, jboolean stream) {
     ensure_backend();
     free_all();
     const std::string path = jstr(env, jpath);
     llama_model_params mp = llama_model_default_params();
     mp.n_gpu_layers = 0;
+    // Modèle plus gros que la mémoire (MoE) : les poids restent dans le fichier projeté en mémoire et Android
+    // garde en RAM les experts les plus servis. La réorganisation ARM des poids, elle, les recopierait tous en RAM.
+    if (stream) mp.use_extra_bufts = false;
     g_model = llama_model_load_from_file(path.c_str(), mp);
     if (!g_model) { LOGe("chargement du modèle impossible : %s", path.c_str()); return JNI_FALSE; }
 
@@ -208,7 +211,7 @@ Java_com_application_nox_gguf_GgufNative_nativeLoad(JNIEnv *env, jobject, jstrin
     if (!g_ctx) { LOGe("contexte impossible (mémoire ?)"); free_all(); return JNI_FALSE; }
     g_batch = llama_batch_init(kBatchSize, 0, 1);
     use_threads(cp.n_threads, cp.n_threads);
-    LOGi("modèle prêt : %s (cpu %s, contexte %d)", path.c_str(), g_cpu_variant.c_str(), (int) llama_n_ctx(g_ctx));
+    LOGi("modèle prêt : %s (cpu %s, contexte %d%s)", path.c_str(), g_cpu_variant.c_str(), (int) llama_n_ctx(g_ctx), stream ? ", lu depuis le stockage" : "");
     return JNI_TRUE;
 }
 

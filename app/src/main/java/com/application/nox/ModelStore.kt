@@ -33,6 +33,19 @@ class ModelStore(private val ctx: Context) {
         val latestUrl: String? = null,
         /** Anciens noms du même modèle (versions déjà proposées avant), toujours reconnus. */
         val alsoFiles: List<String> = emptyList(),
+        /** Fiche technique affichée dans la page des modèles. */
+        val sheet: Sheet? = null,
+    )
+
+    /** Fiche technique en langage simple : vitesses mesurées sur le téléphone quand c'est écrit, sinon estimées. */
+    data class Sheet(
+        val brain: String,
+        val kind: String,
+        val precision: String,
+        val ram: String,
+        val speed: String,
+        val skills: String,
+        val french: String,
     )
 
     /*
@@ -49,6 +62,8 @@ class ModelStore(private val ctx: Context) {
             2_588_147_712L,
             "Le meilleur équilibre pour ton Snapdragon 6 Gen 4 et 8 Go : rapide, très bon français, outils et vue.",
             latestUrl = "https://huggingface.co/litert-community/gemma-4-E2B-it-litert-lm/resolve/main/gemma-4-E2B-it.litertlm",
+            sheet = Sheet("2 milliards de paramètres actifs (5 au total)", "« E » : une partie reste sur le stockage, lue à la demande",
+                "4 bits", "≈ 3 Go", "≈ 9 jetons/s (mesuré, CPU)", GEMMA_SKILLS, "très bon"),
         ),
         Spec(
             "gemma4-e4b", "Gemma 4 E4B  ·  puissance max",
@@ -57,6 +72,8 @@ class ModelStore(private val ctx: Context) {
             3_659_530_240L,
             "Nettement plus intelligent, environ 2× plus lent. Ferme les autres applis : la RAM sera juste.",
             latestUrl = "https://huggingface.co/litert-community/gemma-4-E4B-it-litert-lm/resolve/main/gemma-4-E4B-it.litertlm",
+            sheet = Sheet("4 milliards de paramètres actifs (8 au total)", "« E » : une partie reste sur le stockage, lue à la demande",
+                "4 bits", "≈ 4,5 Go", "≈ 4 à 5 jetons/s (estimé)", GEMMA_SKILLS, "excellent"),
         ),
     )
 
@@ -76,7 +93,7 @@ class ModelStore(private val ctx: Context) {
     fun embedFile(): File? = fileFor(embedSpec).takeIf { isInstalled(embedSpec) && downloadOf(embedSpec)?.active != true }
 
     fun specForFile(name: String): Spec? =
-        catalog.firstOrNull { it.file == name || latestFileOf(it) == name } ?: ggufSuggestions.firstOrNull { it.file == name || name in it.alsoFiles }
+        catalog.firstOrNull { it.file == name || latestFileOf(it) == name } ?: (ggufSuggestions + moeSuggestions).firstOrNull { it.file == name || name in it.alsoFiles }
 
     private fun isEmbedding(name: String) = name.lowercase().contains("embedding")
 
@@ -93,6 +110,7 @@ class ModelStore(private val ctx: Context) {
             2_375_772_704L,
             "Sans censure, bon français, plus lent que Gemma (CPU).",
             alsoFiles = listOf("mlabonne_Qwen3-4B-abliterated-Q4_K_M.gguf"),
+            sheet = Sheet("4 milliards de paramètres", DENSE, "4 bits (Q4_0)", "≈ 2,8 Go", "≈ 5 à 7 jetons/s (estimé)", TEXT_ONLY, "bon"),
         ),
         Spec(
             "qwen3-1.7b-abliterated", "Qwen3 1.7B abliterated",
@@ -101,6 +119,7 @@ class ModelStore(private val ctx: Context) {
             1_056_782_272L,
             "Sans censure, léger et rapide, réponses plus simples.",
             alsoFiles = listOf("mlabonne_Qwen3-1.7B-abliterated-Q4_K_M.gguf"),
+            sheet = Sheet("1,7 milliard de paramètres", DENSE, "4 bits (Q4_0)", "≈ 1,4 Go", "≈ 12 à 16 jetons/s (estimé)", TEXT_ONLY, "correct"),
         ),
         Spec(
             "josiefied-qwen3-4b", "Josiefied Qwen3 4B  ·  le plus libre",
@@ -109,6 +128,7 @@ class ModelStore(private val ctx: Context) {
             2_375_773_664L,
             "Réentraîné pour obéir sans moraliser, puis débridé.",
             alsoFiles = listOf("Josiefied-Qwen3-4B-abliterated-v2.Q4_K_M.gguf"),
+            sheet = Sheet("4 milliards de paramètres", DENSE, "4 bits (Q4_0)", "≈ 2,8 Go", "≈ 5 à 7 jetons/s (estimé)", TEXT_ONLY, "bon"),
         ),
         Spec(
             "dolphin3-llama3.2-3b", "Dolphin 3.0 Llama 3.2 3B",
@@ -117,6 +137,7 @@ class ModelStore(private val ctx: Context) {
             1_921_913_984L,
             "Entraîné sans refus ni sermons. Léger, français moyen.",
             alsoFiles = listOf("Dolphin3.0-Llama3.2-3B-Q4_K_M.gguf"),
+            sheet = Sheet("3 milliards de paramètres", DENSE, "4 bits (Q4_0)", "≈ 2,3 Go", "≈ 7 à 9 jetons/s (estimé)", TEXT_ONLY, "moyen"),
         ),
         Spec(
             "gemma3-4b-abliterated", "Gemma 3 4B abliterated",
@@ -125,6 +146,34 @@ class ModelStore(private val ctx: Context) {
             2_370_065_824L,
             "Sans censure, le meilleur français des GGUF proposés.",
             alsoFiles = listOf("mlabonne_gemma-3-4b-it-abliterated-Q4_K_M.gguf"),
+            sheet = Sheet("4 milliards de paramètres", DENSE, "4 bits (Q4_0)", "≈ 2,8 Go", "≈ 5 à 7 jetons/s (estimé)", TEXT_ONLY, "très bon"),
+        ),
+    )
+
+    /**
+     * Mélanges d'experts (MoE) : seule une petite partie du modèle travaille pour chaque mot. Plus gros que
+     * la RAM, ils sont lus à la demande depuis le stockage : Android garde en mémoire les experts les plus servis.
+     */
+    val moeSuggestions = listOf(
+        Spec(
+            "lfm2-8b-a1b", "LFM2 8B-A1B  ·  MoE rapide",
+            "LFM2-8B-A1B-Q4_0.gguf",
+            "https://huggingface.co/LiquidAI/LFM2-8B-A1B-GGUF/resolve/main/LFM2-8B-A1B-Q4_0.gguf",
+            4_733_893_312L,
+            "Conçu pour les téléphones par Liquid AI : le savoir d'un 8B, la vitesse d'un 1,5B.",
+            maxCtx = 32768,
+            sheet = Sheet("8,3 milliards de paramètres, 1,5 actif par mot", "MoE : 32 experts, 4 au travail à chaque mot",
+                "4 bits (Q4_0)", "≈ 4 à 5 Go, lu en partie depuis le stockage", "≈ 8 à 15 jetons/s (estimé)", TEXT_ONLY, "correct"),
+        ),
+        Spec(
+            "qwen3-30b-a3b", "Qwen3 30B-A3B Instruct  ·  MoE géant",
+            "Qwen3-30B-A3B-Instruct-2507-UD-Q3_K_XL.gguf",
+            "https://huggingface.co/unsloth/Qwen3-30B-A3B-Instruct-2507-GGUF/resolve/main/Qwen3-30B-A3B-Instruct-2507-UD-Q3_K_XL.gguf",
+            13_833_048_480L,
+            "Un vrai gros modèle sur téléphone, pour les questions difficiles où l'on accepte d'attendre. Il faut 14 Go libres.",
+            maxCtx = 32768,
+            sheet = Sheet("30,5 milliards de paramètres, 3,3 actifs par mot", "MoE : 128 experts, 8 au travail à chaque mot",
+                "≈ 3,5 bits (Q3_K_XL dynamique)", "tout ce qui est libre, le reste lu depuis le stockage", "≈ 0,5 à 2 jetons/s (estimé, très lent)", TEXT_ONLY, "très bon"),
         ),
     )
 
@@ -149,6 +198,12 @@ class ModelStore(private val ctx: Context) {
 
     /** Fichiers en cours de téléchargement (catalogue + liens perso) : jamais proposés tant qu'incomplets. */
     fun downloadingFiles(): Set<String> = downloads.filterValues { it.dl.active }.keys.toSet()
+
+    fun totalRamBytes(): Long {
+        val mi = ActivityManager.MemoryInfo()
+        ctx.getSystemService(ActivityManager::class.java).getMemoryInfo(mi)
+        return mi.totalMem
+    }
 
     fun totalRamGb(): Double {
         val mi = ActivityManager.MemoryInfo()
@@ -392,6 +447,9 @@ class ModelStore(private val ctx: Context) {
     fun delete(f: File) = f.delete()
 
     companion object {
+        private const val GEMMA_SKILLS = "texte, outils, photos, voix"
+        private const val TEXT_ONLY = "texte seul"
+        private const val DENSE = "classique : tout le modèle sert à chaque mot"
         fun isModelFile(name: String) = name.endsWith(".litertlm") || name.endsWith(".gguf", ignoreCase = true)
 
         const val ST_PENDING = 1

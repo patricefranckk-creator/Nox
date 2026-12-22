@@ -19,8 +19,11 @@ object GgufNative {
 
     external fun nativeInit(): String
 
-    /** Charge le modèle et crée sa mémoire de travail de [nCtx] jetons. */
-    external fun nativeLoad(path: String, nThreads: Int, nCtx: Int): Boolean
+    /**
+     * Charge le modèle et crée sa mémoire de travail de [nCtx] jetons. [stream] : modèle plus gros que la RAM,
+     * lu à la demande depuis le stockage (sans réorganisation des poids).
+     */
+    external fun nativeLoad(path: String, nThreads: Int, nCtx: Int, stream: Boolean): Boolean
 
     external fun nativeUnload()
 

@@ -74,6 +74,11 @@ class ModelsDialog(private val a: MainActivity) {
         body.addView(a.text("Moteur llama.cpp : processeur seulement, texte seul (pas d'image, de voix ni d'outils). Ces modèles répondent sans filtre.", 12.5f, Ui.MUTED))
         store.ggufSuggestions.forEach { body.addView(card(it)) }
 
+        body.addView(a.sectionTitle("Gros modèles · MoE (llama.cpp)"))
+        body.addView(a.text("Mélange d'experts : seule une petite partie du modèle travaille pour chaque mot. Plus gros que la RAM, " +
+            "ils sont lus à la demande depuis le stockage : plus lents, mais bien plus savants. Texte seul.", 12.5f, Ui.MUTED))
+        store.moeSuggestions.forEach { body.addView(card(it)) }
+
         val imported = store.localModels().filter { f -> store.specForFile(f.name)?.takeIf { it.file == f.name } == null }
         if (imported.isNotEmpty()) {
             body.addView(a.sectionTitle("Modèles importés"))
@@ -123,6 +128,7 @@ class ModelsDialog(private val a: MainActivity) {
         val box = cardBox(selected = a.prefs.modelPath == store.fileFor(s).absolutePath && store.isInstalled(s))
         box.addView(a.text(s.title, 16f, Ui.TEXT, bold = true))
         box.addView(a.text("${ModelStore.human(s.sizeBytes)} · ${s.pitch}", 13f, Ui.MUTED).apply { setPadding(0, a.dp(4), 0, a.dp(8)) })
+        s.sheet?.let { box.addView(sheet(it)) }
 
         val dl = store.downloadOf(s)
         when {
@@ -182,6 +188,25 @@ class ModelsDialog(private val a: MainActivity) {
             }
         }
         return box
+    }
+
+    /** Fiche technique : une ligne par point, intitulé à gauche, valeur à droite. */
+    private fun sheet(sh: ModelStore.Sheet): View {
+        val table = LinearLayout(a).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(a.dp(12), a.dp(8), a.dp(12), a.dp(8))
+            background = Ui.rounded(0x40000000, a.dp(12).toFloat(), Ui.STROKE, a.dp(1))
+        }
+        listOf("Cerveau" to sh.brain, "Architecture" to sh.kind, "Précision" to sh.precision, "RAM" to sh.ram,
+            "Vitesse" to sh.speed, "Sait faire" to sh.skills, "Français" to sh.french).forEach { (k, v) ->
+            table.addView(LinearLayout(a).apply {
+                orientation = LinearLayout.HORIZONTAL
+                setPadding(0, a.dp(3), 0, a.dp(3))
+                addView(a.text(k, 12.5f, Ui.MUTED), LinearLayout.LayoutParams(a.dp(96), -2))
+                addView(a.text(v, 12.5f, Ui.TEXT), LinearLayout.LayoutParams(0, -2, 1f))
+            })
+        }
+        return table.apply { layoutParams = LinearLayout.LayoutParams(-1, -2).apply { bottomMargin = a.dp(10) } }
     }
 
     private fun customCard(file: String, dl: ModelStore.Dl): View {
