@@ -150,6 +150,9 @@ class Bench(private val a: MainActivity) {
         Case("spécialiste", "Combien font 5 miles en kilomètres ?", listOf(has("8,05 km", "8[,.]0[45]"))),
         Case("spécialiste", "Convertis 30 degrés Celsius en Fahrenheit.", listOf(has("86 °F", "\\b86\\b"))),
         Case("spécialiste", "Dans combien de jours est Noël ?", listOf(has("un nombre de jours", "\\d+ jours?|aujourd'hui|demain"))),
+        Case("encyclopédie", "Quelle est la capitale du Japon ?", listOf(has("Tokyo", "tokyo"))),
+        Case("encyclopédie", "Quand est né Victor Hugo ?", listOf(has("1802", "1802"))),
+        Case("encyclopédie", "Quel est le plus long fleuve de France ?", listOf(has("la Loire ou le Rhin", "loire|rhin"))),
         Case("internet", "Quelles sont les dernières actualités sur la conquête spatiale ?", listOf(noLeak()), tool = "internet", args = "espace" to "spatial|espace"),
         Case("internet", "Trouve sur Wikipédia la hauteur de la tour Eiffel.", listOf(noLeak()), tool = "internet", args = "tour Eiffel" to "eiffel"),
 
@@ -442,6 +445,13 @@ class Bench(private val a: MainActivity) {
                 listOfNotNull(c.tool?.let { "pris en charge avant Gemma par le spécialiste « ${ex.label} » (attendu l'outil $it)" })
             NoxLog.i("BANC", "${if (failed.isEmpty()) "✓" else "✗"} ${c.q.take(60)} · spécialiste ${ex.label}")
             return Result(c, "${ex.text}\n(spécialiste ${ex.label}, sans Gemma)", failed.isEmpty(), false, failed, 0, 0, listOf("${ex.label}(…)"))
+        }
+        // encyclopédie de poche (si elle est installée) : réponse directe vérifiée de la même façon
+        if (c.image == null && !c.bare) Facts.answer(c.q)?.takeIf { it.context == null }?.let { fx ->
+            val failed = c.checks.filter { !it.ok(fx.text) }.map { it.label } + common(c, fx.text) +
+                listOfNotNull(c.tool?.let { "pris en charge avant Gemma par l'encyclopédie de poche (attendu l'outil $it)" })
+            NoxLog.i("BANC", "${if (failed.isEmpty()) "✓" else "✗"} ${c.q.take(60)} · encyclopédie de poche")
+            return Result(c, "${fx.text}\n(encyclopédie de poche, sans Gemma)", failed.isEmpty(), false, failed, 0, 0, listOf("encyclopédie(…)"))
         }
         if (c.image == null && !c.bare) shortcut(c.q)?.let { by ->
             val ok = by == c.tool

@@ -47,6 +47,23 @@ class SkillsDialog(private val a: MainActivity) {
                         }
                         return@Thread
                     }
+                    if (FactsDb.isFacts(tmp)) {
+                        a.runOnUiThread { prog.setMessage("Installation de l'encyclopédie de poche…") }
+                        val db = try { FactsDb.install(a, tmp) } catch (t: Throwable) {
+                            tmp.delete()
+                            a.runOnUiThread { prog.dismiss(); a.toast("Encyclopédie illisible : ${t.message}") }
+                            return@Thread
+                        }
+                        a.runOnUiThread {
+                            prog.dismiss()
+                            NoxDialog.Builder(a).setTitle("Encyclopédie de poche installée").setIcon("📚")
+                                .setMessage("${Facts.num(db.subjects.toDouble())} sujets · ${Facts.num(db.facts.toDouble())} faits Wikidata (${db.date})\n\n" +
+                                    "Nox répond maintenant sans Gemma aux questions de faits : capitales, populations, dates de naissance, auteurs, " +
+                                    "classements (« les 10 villes les plus peuplées de France »)…\n« Parle-moi de… » donne la fiche à Gemma, qui la met en phrases.")
+                                .setPositiveButton("OK", null).show()
+                        }
+                        return@Thread
+                    }
                     a.runOnUiThread { prog.setMessage("Intégration des fiches…") }
                     a.library.importFreekipedia(tmp) { r, err ->
                         prog.dismiss()
@@ -190,6 +207,24 @@ class SkillsDialog(private val a: MainActivity) {
                         }
                         else -> a.library.removeFreekipedia { render() }
                     }
+                }.show()
+            }
+        })
+        val encyclo = FactsDb.current
+        body.addView(a.text(if (encyclo != null) "📚  Encyclopédie de poche : ${Facts.num(encyclo.subjects.toDouble())} sujets · ${encyclo.date}"
+            else "📚  Encyclopédie de poche : pas encore installée", 14f, Ui.TEXT).apply {
+            setPadding(a.dp(12), a.dp(9), a.dp(12), a.dp(9))
+            background = Ui.ripple(Ui.rounded(Ui.CARD, a.dp(12).toFloat(), 0x22FFFFFF, a.dp(1)))
+            layoutParams = LinearLayout.LayoutParams(-1, -2).apply { topMargin = a.dp(8) }
+            setOnClickListener {
+                if (encyclo == null) NoxDialog.Builder(a).setTitle("Encyclopédie de poche").setIcon("📚")
+                    .setMessage("Dans Freekipedia, touche « Encyclopédie de poche » : l'appli fabrique le fichier nox_faits_<date>.db (une demi-heure, " +
+                        "environ 46 Mo) dans Téléchargements. Choisis-le ensuite ici.")
+                    .setPositiveButton("Choisir le fichier") { _, _ -> pickFreekipedia(a) }.setNegativeButton("Fermer", null).show()
+                else NoxDialog.Builder(a).setTitle("Encyclopédie de poche").setItems(arrayOf("Installer une mise à jour (.db)", "Retirer l'encyclopédie")) { _, w ->
+                    if (w == 0) pickFreekipedia(a)
+                    else NoxDialog.Builder(a).setMessage("Retirer l'encyclopédie de poche (${FactsDb.size(a) / 1_000_000} Mo) ? Nox renverra ces questions à Gemma.")
+                        .setPositiveButton("Retirer") { _, _ -> FactsDb.remove(a); render() }.setNegativeButton("Annuler", null).show()
                 }.show()
             }
         })

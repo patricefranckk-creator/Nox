@@ -801,6 +801,8 @@ class MainActivity : Activity(), VoiceIn.Listener, VoiceOut.Listener, AudioCaptu
 
     /** Dernière réponse tirée de la bibliothèque (question + passages), pour « plus de détails ». */
     private var lastLibrary: Pair<String, List<Library.Hit>>? = null
+    /** Fiche de la dernière réponse de l'encyclopédie de poche, pour « dis-m'en plus ». */
+    private var lastFacts: String? = null
     @Volatile private var routing = false
     /** Pages lues par la dernière recherche internet (pour « retiens cette page »). */
     @Volatile private var lastWeb: List<WebSearch.Result> = emptyList()
@@ -902,6 +904,8 @@ class MainActivity : Activity(), VoiceIn.Listener, VoiceOut.Listener, AudioCaptu
     /** [spoken] : à l'oral, les fiches ne sont consultées que si on le demande (« regarde dans mes fiches »). */
     private fun route(text: String, prior: List<ChatMsg>, view: TurnView, l: LlmEngine.StreamListener, spoken: Boolean) {
         routing = true
+        val factsSheet = lastFacts
+        lastFacts = null
         Thread {
             val toModel: () -> Unit = { prefs.tally(GEMMA); main.post { routing = false; lastLibrary = null; engine.send(text, prior, l, hint = Intents.toolHint(text), rag = !spoken); refreshAction() } }
             try {
@@ -953,6 +957,8 @@ class MainActivity : Activity(), VoiceIn.Listener, VoiceOut.Listener, AudioCaptu
                     catch (e: Throwable) { NoxLog.w("ROUTE", "Commande directe ${c.skill} impossible, le modèle prend la main : ${e.message}"); null }
                 }
                 val web = if (clock == null && done == null && prefs.webSearch) WebSearch.queryOf(text) else null
+                val facts = if (clock == null && done == null && web == null && Intents.libraryQuery(text) == null &&
+                    !(factsSheet != null && Router.isMoreDetails(text))) Facts.answer(text) else null
                 when {
                     done != null -> main.post {
                         prefs.tally("$WITHOUT_GEMMA commande directe")
@@ -985,6 +991,30 @@ class MainActivity : Activity(), VoiceIn.Listener, VoiceOut.Listener, AudioCaptu
                             }
                             refreshAction()
                         }
+                    }
+                    factsSheet != null && Router.isMoreDetails(text) -> {
+                        prefs.tally("$GEMMA + encyclopédie")
+                        NoxLog.p("ROUTE", "Plus de détails : la fiche de l'encyclopédie de poche va à Gemma")
+                        main.post { routing = false; lastLibrary = null; engine.send(text, prior, l, null, factsSheet); refreshAction() }
+                    }
+                    facts?.context != null -> {
+                        prefs.tally("$GEMMA + encyclopédie")
+                        NoxLog.p("ROUTE", "Encyclopédie de poche : fiche « ${facts.title} » donnée à Gemma")
+                        main.post {
+                            routing = false
+                            lastLibrary = null
+                            engine.send(text, prior, l, null, facts.context, listOfNotNull(facts.title?.let { "📚 $it" }))
+                            refreshAction()
+                        }
+                    }
+                    facts != null -> main.post {
+                        prefs.tally("$WITHOUT_GEMMA encyclopédie")
+                        routing = false
+                        lastLibrary = null
+                        lastFacts = facts.more
+                        NoxLog.p("ROUTE", "Encyclopédie de poche : réponse sans Gemma (${facts.title ?: "classement"})")
+                        l.onChunk(facts.text)
+                        l.onDone("${Facts.LABEL} · Wikidata")
                     }
                     lastLibrary != null && Router.isMoreDetails(text) -> {
                         prefs.tally("$GEMMA + fiches")
