@@ -92,6 +92,7 @@ class MainActivity : Activity(), VoiceIn.Listener, VoiceOut.Listener, AudioCaptu
         Nox.init(this)
         Nox.ui = this
         voiceOut = VoiceOut(this, prefs, this)
+        voiceOut.onFirstSound = { voiceStep("premier son"); voiceEndAt = 0L }
         voiceOut.onMuted = {
             toast("Nox parle, mais le volume des médias est à zéro : monte le son")
             if (::voicePage.isInitialized) voicePage.notice("🔇 Volume des médias à zéro : monte le son pour entendre Nox")
@@ -629,7 +630,8 @@ class MainActivity : Activity(), VoiceIn.Listener, VoiceOut.Listener, AudioCaptu
             else -> "Aucun modèle chargé"
         })
         if (!listen) return
-        if (engine.ready) { if (!engine.busy && !voiceOut.speaking && !listeningNow) startListening() }
+        // pendant le réveil de Gemma, le micro s'ouvre déjà : la phrase part dès qu'il est prêt
+        if (engine.ready || Nox.loading) { if (!engine.busy && !voiceOut.speaking && !listeningNow) startListening() }
         else listenWhenReady = true
     }
 
@@ -659,7 +661,7 @@ class MainActivity : Activity(), VoiceIn.Listener, VoiceOut.Listener, AudioCaptu
 
     fun onNeuronTap() {
         when {
-            !engine.ready -> if (!Nox.loading) ModelsDialog(this).show()
+            !engine.ready && !Nox.loading -> ModelsDialog(this).show()
             engine.busy || voiceOut.speaking -> { interrupt(); startListening() }
             capture?.active == true -> capture?.finish()   // « j'ai fini » : on envoie ce qui a été dit
             voiceIn?.active == true -> { voiceIn?.finish(); setMode(NeuronView.State.THINKING, "Je finis d'écouter…") }
@@ -690,13 +692,27 @@ class MainActivity : Activity(), VoiceIn.Listener, VoiceOut.Listener, AudioCaptu
     private fun sendAudio(wavs: List<ByteArray>, ms: Long) = runTurn(null, wavs, ms)
 
     /** Un tour de parole complet : tour utilisateur → réflexion → réponse en flux (+ voix). */
-    private fun runTurn(text: String?, wav: List<ByteArray>?, ms: Long, image: ByteArray? = null) {
-        if (!engine.ready) {
+    private fun runTurn(text: String?, wav: List<ByteArray>?, ms: Long, image: ByteArray? = null, quick: Pair<String, String>? = null) {
+        if (!engine.ready && quick == null) {
             if (Nox.loading) {
-                // gardé et envoyé dès le réveil : le dernier message remplace un précédent encore en attente
-                pendingTurn = { runTurn(text, wav, ms, image) }
-                NoxLog.i("TOUR", "Message gardé : envoyé dès que Nox est prêt")
-                voicePage.notice("Je me réveille · je réponds dès que je suis prêt")
+                val hold = {
+                    // gardé et envoyé dès le réveil : le dernier message remplace un précédent encore en attente
+                    pendingTurn = { runTurn(text, wav, ms, image) }
+                    NoxLog.i("TOUR", "Message gardé : envoyé dès que Nox est prêt")
+                    voicePage.notice("Je me réveille · je réponds dès que je suis prêt")
+                }
+                if (text == null || wav != null || image != null || interp != null) { hold(); return }
+                // pendant le réveil de Gemma, les spécialistes répondent déjà
+                Thread {
+                    val q = try { quickAnswer(text) } catch (t: Throwable) { NoxLog.w("ROUTE", "Réponse rapide impossible : ${t.message}"); null }
+                    main.post {
+                        when {
+                            q != null -> runTurn(text, null, 0L, null, q)
+                            engine.ready -> runTurn(text, null, 0L)
+                            else -> hold()
+                        }
+                    }
+                }.start()
                 return
             }
             NoxLog.w("TOUR", "Tour ignoré : aucun modèle chargé")
@@ -752,6 +768,7 @@ class MainActivity : Activity(), VoiceIn.Listener, VoiceOut.Listener, AudioCaptu
             private fun finalUi() { main.removeCallbacks(uiTick); uiPending = false }
 
             override fun onChunk(text: String) {
+                if (voiceFirstWord) { voiceFirstWord = false; voiceStep("premier mot de la réponse") }
                 reply.text += text
                 if (speak) voiceOut.feed(text)
                 val now = android.os.SystemClock.uptimeMillis()
@@ -792,11 +809,44 @@ class MainActivity : Activity(), VoiceIn.Listener, VoiceOut.Listener, AudioCaptu
             }
         }
         when {
+            quick != null -> { lastLibrary = null; listener.onChunk(quick.first); listener.onDone(quick.second) }
             wav != null -> { lastLibrary = null; engine.sendAudio(wav, ms, prior, listener) }
             image != null || text == null -> { lastLibrary = null; engine.send(text ?: "", prior, listener, image) }
             else -> route(text, prior, view, listener, userMsg.voice)
         }
         refreshAction()
+    }
+
+    /**
+     * Réponse sans Gemma, pendant qu'il se réveille : horloge, spécialistes, météo, commandes, encyclopédie.
+     * Rien si la question demande Gemma (ou une phrase spéciale) : elle attend alors le réveil.
+     */
+    private fun quickAnswer(text: String): Pair<String, String>? {
+        val hour = java.util.Calendar.getInstance().get(java.util.Calendar.HOUR_OF_DAY)
+        if (Intents.detect(text, hour) != null || Cloud.imageRequest(text) != null) return null
+        Router.timeAnswer(text)?.let { prefs.tally("$WITHOUT_GEMMA horloge"); return it to "horloge du téléphone" }
+        Experts.answer(text)?.let { prefs.tally("$WITHOUT_GEMMA ${it.label}"); return it.text to it.label }
+        Experts.weather(text)?.let { ask ->
+            val forecast = try { Briefing.forecast(ask) } catch (e: Throwable) { null } ?: return null
+            prefs.tally("$WITHOUT_GEMMA météo")
+            return forecast to "météo · Open-Meteo"
+        }
+        if (prefs.skillsEnabled) {
+            val chain = Commands.matchAll(text) ?: Commands.match(text)?.let { listOf(it) }
+            if (chain != null) {
+                val outs = chain.map { c ->
+                    try { Nox.skills.all.first { it.name == c.skill }.run(c.args) }
+                    catch (e: Throwable) { "${c.label} : impossible (${e.message})" }
+                }
+                prefs.tally("$WITHOUT_GEMMA commande directe")
+                return outs.joinToString("\n") to "commande directe"
+            }
+        }
+        if (prefs.webSearch && WebSearch.queryOf(text) != null || Intents.libraryQuery(text) != null) return null
+        val facts = Facts.answer(text)?.takeIf { it.context == null } ?: return null
+        prefs.tally("$WITHOUT_GEMMA encyclopédie")
+        main.post { lastFacts = facts.more }
+        return facts.text to "${Facts.LABEL} · Wikidata"
     }
 
     /** Dernière réponse tirée de la bibliothèque (question + passages), pour « plus de détails ». */
@@ -907,7 +957,7 @@ class MainActivity : Activity(), VoiceIn.Listener, VoiceOut.Listener, AudioCaptu
         val factsSheet = lastFacts
         lastFacts = null
         Thread {
-            val toModel: () -> Unit = { prefs.tally(GEMMA); main.post { routing = false; lastLibrary = null; engine.send(text, prior, l, hint = Intents.toolHint(text), rag = !spoken); refreshAction() } }
+            val toModel: () -> Unit = { prefs.tally(GEMMA); main.post { routing = false; lastLibrary = null; engine.send(text, prior, l, hint = Intents.toolHint(text), rag = !spoken, oral = spoken); refreshAction() } }
             try {
                 val hour = java.util.Calendar.getInstance().get(java.util.Calendar.HOUR_OF_DAY)
                 interp?.let { lang ->
@@ -987,7 +1037,7 @@ class MainActivity : Activity(), VoiceIn.Listener, VoiceOut.Listener, AudioCaptu
                                 l.onError("Pas de résultat sur internet pour « $web ». Vérifie la connexion.")
                             } else {
                                 view.setSources(results.take(5).map { it.title + TurnView.SEP + it.url })
-                                engine.send(text, prior, l, null, WebSearch.contextBlock(web, results, engine.contextBudget(text.length)))
+                                engine.send(text, prior, l, null, WebSearch.contextBlock(web, results, engine.contextBudget(text.length)), oral = spoken)
                             }
                             refreshAction()
                         }
@@ -1003,7 +1053,7 @@ class MainActivity : Activity(), VoiceIn.Listener, VoiceOut.Listener, AudioCaptu
                         main.post {
                             routing = false
                             lastLibrary = null
-                            engine.send(text, prior, l, null, facts.context, listOfNotNull(facts.title?.let { "📚 $it" }))
+                            engine.send(text, prior, l, null, facts.context, listOfNotNull(facts.title?.let { "📚 $it" }), oral = spoken)
                             refreshAction()
                         }
                     }
@@ -1037,12 +1087,12 @@ class MainActivity : Activity(), VoiceIn.Listener, VoiceOut.Listener, AudioCaptu
                             lastLibrary = q to hits
                             if (hits.isEmpty()) {
                                 voicePage.notice("Rien dans tes fiches sur « $q » · Gemma répond seul")
-                                engine.send(text, prior, l, hint = Intents.toolHint(text), rag = false)
+                                engine.send(text, prior, l, hint = Intents.toolHint(text), rag = false, oral = spoken)
                             } else {
                                 view.setSources(hits.map { it.chunk.title }.distinct())
                                 // GGUF : chaque fiche réduite à son passage le plus utile (lecture lente sur processeur)
                                 val block = if (engine.gguf) library.contextBlock(hits, 1400, focus = q, perHit = 420) else library.contextBlock(hits)
-                                engine.send(text, prior, l, null, block, hits.map { it.chunk.title })
+                                engine.send(text, prior, l, null, block, hits.map { it.chunk.title }, oral = spoken)
                             }
                             refreshAction()
                         }
@@ -1312,7 +1362,7 @@ class MainActivity : Activity(), VoiceIn.Listener, VoiceOut.Listener, AudioCaptu
         if (Bubble.shown) messages.lastOrNull()?.takeIf { !it.fromUser }?.let { Bubble.say(it.text) }
         chats.save(messages)
         if (!engine.busy) engine.lighten(messages.toList())
-        if (spoken) voiceOut.endStream()
+        if (spoken) voiceOut.endStream() else voiceEndAt = 0L
         if (!voiceOut.speaking && !listeningNow) setMode(NeuronView.State.IDLE, idleHint())
         if (!spoken) maybeRelisten()
         refreshAction()
@@ -1363,7 +1413,7 @@ class MainActivity : Activity(), VoiceIn.Listener, VoiceOut.Listener, AudioCaptu
     // ================================================================ voix — entrée
 
     private fun startListening() {
-        if (!engine.ready) return
+        if (!engine.ready && !Nox.loading) return
         if (checkSelfPermission(Manifest.permission.RECORD_AUDIO) != PackageManager.PERMISSION_GRANTED) {
             requestPermissions(arrayOf(Manifest.permission.RECORD_AUDIO), REQ_MIC); return
         }
@@ -1377,7 +1427,7 @@ class MainActivity : Activity(), VoiceIn.Listener, VoiceOut.Listener, AudioCaptu
             capture?.start(prefs.patienceMs, prefs.maxListenSec)
             return
         }
-        if (voiceIn == null) voiceIn = VoiceIn(this, this)
+        if (voiceIn == null) voiceIn = VoiceIn(this, this).apply { complete = ::isComplete }
         voiceIn?.patienceMs = prefs.patienceMs
         voiceIn?.maxMs = prefs.maxListenSec * 1000L
         setMode(NeuronView.State.LISTENING, "Je t'écoute…")
@@ -1413,7 +1463,29 @@ class MainActivity : Activity(), VoiceIn.Listener, VoiceOut.Listener, AudioCaptu
         if (!voicePage.isOpen) statsLine.text = text
     }
 
+    /** Question qu'un spécialiste sait déjà traiter : inutile d'attendre la fin du silence. */
+    private fun isComplete(t: String): Boolean = interp == null && try {
+        Router.timeAnswer(t) != null || Experts.answer(t) != null || Experts.weather(t) != null ||
+            (prefs.skillsEnabled && Commands.match(t) != null) || Facts.answer(t) != null
+    } catch (_: Throwable) { false }
+
+    /** Chronomètre du tour vocal : fin de ta parole → texte compris → premier mot → premier son. */
+    private var voiceEndAt = 0L
+    private var voiceHeardAt = 0L
+    private var voiceFirstWord = false
+
+    private fun voiceStep(what: String) {
+        if (voiceEndAt == 0L) return
+        NoxLog.p("VOIX", "Tour vocal : $what ${System.currentTimeMillis() - voiceEndAt} ms après la fin de ta parole" +
+            if (voiceHeardAt > 0) " (${System.currentTimeMillis() - voiceHeardAt} ms après le texte compris)" else "")
+    }
+
     override fun onFinal(text: String) {
+        voiceEndAt = voiceIn?.lastVoiceAt?.takeIf { it > 0 } ?: System.currentTimeMillis()
+        voiceHeardAt = 0L
+        voiceStep("texte compris")
+        voiceHeardAt = System.currentTimeMillis()
+        voiceFirstWord = true
         NoxLog.i("OREILLE", "Compris : « $text »")
         voicePage.heard(text, final = true)
         voicePage.setLevel(0f)

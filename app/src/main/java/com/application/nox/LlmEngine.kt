@@ -408,8 +408,10 @@ class LlmEngine(
      * pertinents existent, ils sont glissés devant le message — Gemma répond avec, sans appel d'outil.
      */
     fun send(text: String, history: List<ChatMsg>, l: StreamListener, image: ByteArray? = null,
-             context: String? = null, contextTitles: List<String>? = null, hint: String? = null, rag: Boolean = true) {
+             context: String? = null, contextTitles: List<String>? = null, hint: String? = null, rag: Boolean = true,
+             oral: Boolean = false) {
         if (busy) return
+        val note = if (oral) ORAL_NOTE else ""
         busy = true
         worker.execute {
             if (context != null) {
@@ -422,7 +424,7 @@ class LlmEngine(
                     context.take(room).substringBeforeLast('\n').ifBlank { context.take(room) }
                 }
                 heavyChars = ctxText.length
-                val full = ctxText + "\nMessage de l'utilisateur : " + text
+                val full = ctxText + "\nMessage de l'utilisateur : " + text + note
                 if (gguf) ggufSubmit(full, text, l, "texte") else submitNow(Message.user(full), full.length, null, history, l, "texte")
                 return@execute
             }
@@ -442,7 +444,7 @@ class LlmEngine(
             else library.contextBlock(hits)
             heavyChars = ctxBlock.length
             if (hits.isNotEmpty()) { val titles = hits.map { it.chunk.title }; post { l.onContext(titles) } }
-            val asked = if (hint != null && skillsActive) "$text\n(outil adapté : « $hint »)" else text
+            val asked = (if (hint != null && skillsActive) "$text\n(outil adapté : « $hint »)" else text) + note
             if (hint != null && skillsActive) NoxLog.d("GEN", "Indice d'outil : $hint")
             val full = if (ctxBlock.isEmpty()) asked else ctxBlock + "\nMessage de l'utilisateur : " + asked
             if (gguf) {
@@ -968,6 +970,8 @@ class LlmEngine(
         /** En GGUF, extraits (bibliothèque, internet) limités : llama.cpp les lit à ~15-20 jetons/s sur processeur. */
         private const val GGUF_CONTEXT_CHARS = 2000
         /** Fiches injectées automatiquement en GGUF : 2 passages ciblés (≈ 170 jetons avec le cadre). */
+        /** Message parlé : réponse courte, faite pour être écoutée (elle commence et finit plus tôt). */
+        private const val ORAL_NOTE = "\n(Réponse à l'oral : 2 ou 3 phrases courtes, sans liste, sans titre, sans ligne de relances >>.)"
         private const val GGUF_RAG_HITS = 3
         private const val GGUF_RAG_PER_HIT = 420
         private const val GGUF_RAG_CHARS = 1000

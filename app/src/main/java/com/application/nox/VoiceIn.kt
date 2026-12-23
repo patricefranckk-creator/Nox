@@ -45,6 +45,10 @@ class VoiceIn(private val ctx: Context, private val listener: Listener) {
     private var continuing = false
     private var spoke = false
     private var finishing = false
+    /** Dernier signe de parole (mot reconnu ou fin de parole) : le silence se compte une seule fois depuis là. */
+    var lastVoiceAt = 0L; private set
+    /** Phrase reconnue comme complète (question d'un spécialiste, commande…) : rendue sans attendre le silence. */
+    var complete: ((String) -> Boolean)? = null
     private val gap = Runnable {
         if (!active || !continuing || spoke) return@Runnable
         NoxLog.d("VOIX", "Silence de $patienceMs ms : fin du message")
@@ -57,6 +61,7 @@ class VoiceIn(private val ctx: Context, private val listener: Listener) {
         if (!active || ready) return@Runnable
         NoxLog.w("VOIX", "Reconnaissance Android muette depuis ${READY_TIMEOUT_MS} ms (sur l'appareil=$onDevice)")
         try { recognizer?.cancel() } catch (_: Throwable) {}
+        Quiet.restoreSoon()
         if (!triedFallback) {
             triedFallback = true
             build(preferOnDevice = !onDevice)
@@ -87,8 +92,9 @@ class VoiceIn(private val ctx: Context, private val listener: Listener) {
         putExtra(RecognizerIntent.EXTRA_PARTIAL_RESULTS, true)
         putExtra(RecognizerIntent.EXTRA_PREFER_OFFLINE, language == FRENCH)
         putExtra(RecognizerIntent.EXTRA_MAX_RESULTS, 1)
-        putExtra(RecognizerIntent.EXTRA_SPEECH_INPUT_COMPLETE_SILENCE_LENGTH_MILLIS, patienceMs.toLong())
-        putExtra(RecognizerIntent.EXTRA_SPEECH_INPUT_POSSIBLY_COMPLETE_SILENCE_LENGTH_MILLIS, (patienceMs - 300).coerceAtLeast(800).toLong())
+        // la reconnaissance rend vite chaque morceau ; la vraie patience est comptée par Nox, une seule fois
+        putExtra(RecognizerIntent.EXTRA_SPEECH_INPUT_COMPLETE_SILENCE_LENGTH_MILLIS, minOf(patienceMs, ENGINE_SILENCE_MS).toLong())
+        putExtra(RecognizerIntent.EXTRA_SPEECH_INPUT_POSSIBLY_COMPLETE_SILENCE_LENGTH_MILLIS, minOf(patienceMs, ENGINE_SILENCE_MS - 200).toLong())
     }
 
     fun start() {
@@ -96,6 +102,7 @@ class VoiceIn(private val ctx: Context, private val listener: Listener) {
         continuing = false
         finishing = false
         sessionAt = System.currentTimeMillis()
+        lastVoiceAt = sessionAt
         listen()
     }
 
@@ -107,6 +114,7 @@ class VoiceIn(private val ctx: Context, private val listener: Listener) {
         }
         active = true
         ready = false
+        Quiet.hush(ctx)
         startedAt = System.currentTimeMillis()
         NoxLog.d("VOIX", "Écoute Android lancée (sur l'appareil=$onDevice, patience $patienceMs ms)")
         main.removeCallbacks(watchdog)
@@ -125,6 +133,7 @@ class VoiceIn(private val ctx: Context, private val listener: Listener) {
         main.removeCallbacks(watchdog)
         active = false
         continuing = false
+        Quiet.restoreSoon()
         val t = heard.toString().trim()
         heard.setLength(0)
         if (t.isEmpty()) listener.onNothing() else listener.onFinal(t)
@@ -137,6 +146,7 @@ class VoiceIn(private val ctx: Context, private val listener: Listener) {
         continuing = false
         if (!active) return
         active = false
+        Quiet.restoreSoon()
         NoxLog.d("VOIX", "Écoute Android annulée")
         try { recognizer?.cancel() } catch (_: Throwable) {}
     }
@@ -155,6 +165,7 @@ class VoiceIn(private val ctx: Context, private val listener: Listener) {
         main.removeCallbacks(watchdog)
         main.removeCallbacks(gap)
         active = false
+        Quiet.restore()
         recognizer?.destroy()
         recognizer = null
     }
@@ -164,22 +175,27 @@ class VoiceIn(private val ctx: Context, private val listener: Listener) {
             ready = true
             main.removeCallbacks(watchdog)
             NoxLog.d("VOIX", "Micro prêt en ${System.currentTimeMillis() - startedAt} ms" + if (continuing) " (reprise)" else "")
-            if (continuing) { main.removeCallbacks(gap); main.postDelayed(gap, patienceMs.toLong()) }
+            if (continuing) {
+                // le silence a déjà couru pendant que la reconnaissance rendait son résultat et rouvrait le micro
+                val left = (patienceMs - (System.currentTimeMillis() - lastVoiceAt)).coerceAtLeast(MIN_GAP_MS)
+                main.removeCallbacks(gap); main.postDelayed(gap, left)
+            }
             else listener.onListening()
         }
         override fun onBeginningOfSpeech() {
             spoke = true
+            lastVoiceAt = System.currentTimeMillis()
             main.removeCallbacks(gap)
             NoxLog.d("VOIX", "Parole détectée")
         }
         override fun onRmsChanged(rmsdB: Float) = listener.onLevel(((rmsdB + 2f) / 12f).coerceIn(0f, 1f))
         override fun onBufferReceived(buffer: ByteArray?) {}
-        override fun onEndOfSpeech() = listener.onLevel(0f)
+        override fun onEndOfSpeech() { lastVoiceAt = System.currentTimeMillis(); listener.onLevel(0f) }
         override fun onEvent(eventType: Int, params: Bundle?) {}
 
         override fun onPartialResults(partial: Bundle?) {
             val t = partial?.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION)?.firstOrNull()
-            if (!t.isNullOrBlank()) { spoke = true; main.removeCallbacks(gap); listener.onPartial((heard.toString() + " " + t).trim()) }
+            if (!t.isNullOrBlank()) { spoke = true; lastVoiceAt = System.currentTimeMillis(); main.removeCallbacks(gap); listener.onPartial((heard.toString() + " " + t).trim()) }
         }
 
         override fun onResults(results: Bundle?) {
@@ -189,6 +205,10 @@ class VoiceIn(private val ctx: Context, private val listener: Listener) {
             val t = results?.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION)?.firstOrNull()
             if (!t.isNullOrBlank()) heard.append(' ').append(t.trim())
             val elapsed = System.currentTimeMillis() - sessionAt
+            if (!finishing && heard.isNotBlank() && complete?.invoke(heard.toString().trim()) == true) {
+                NoxLog.d("VOIX", "Phrase complète : rendue sans attendre le silence")
+                deliver(); return
+            }
             // on rouvre le micro pour la suite, sauf fin demandée, rien entendu du tout, ou message trop long
             if (!finishing && heard.isNotBlank() && elapsed < maxMs && patienceMs > 0) {
                 listener.onPartial(heard.toString().trim())
@@ -208,6 +228,7 @@ class VoiceIn(private val ctx: Context, private val listener: Listener) {
             }
             continuing = false
             active = false
+            Quiet.restoreSoon()
             if (error != SpeechRecognizer.ERROR_NO_MATCH && error != SpeechRecognizer.ERROR_SPEECH_TIMEOUT && error != SpeechRecognizer.ERROR_CLIENT)
                 NoxLog.w("VOIX", "Reconnaissance Android : erreur $error (sur l'appareil=$onDevice)")
             else NoxLog.d("VOIX", "Reconnaissance : rien compris (code $error)")
@@ -245,6 +266,10 @@ class VoiceIn(private val ctx: Context, private val listener: Listener) {
     companion object {
         const val FRENCH = "fr-FR"
         private const val READY_TIMEOUT_MS = 5000L
+        /** Fenêtre minimale pour reprendre la parole après une pause. */
+        private const val MIN_GAP_MS = 600L
+        /** Silence après lequel la reconnaissance du téléphone rend un morceau. */
+        private const val ENGINE_SILENCE_MS = 1000
         /** Langue écoutée (le mode interprète alterne entre le français et l'autre langue). */
         @Volatile var language = FRENCH
     }

@@ -21,6 +21,11 @@ class VoiceOut(private val ctx: Context, private val prefs: Prefs, private val l
 
     /** Appelé quand Nox parle mais que le volume des médias est à zéro (rien ne s'entendrait). */
     var onMuted: (() -> Unit)? = null
+    /** Premier son de la réponse en cours (chronomètre du tour vocal). */
+    var onFirstSound: (() -> Unit)? = null
+    /** Rien encore envoyé à la synthèse dans ce flux : le premier morceau part dès une virgule. */
+    private var firstPiece = true
+    private var firstSoundPending = false
 
     interface Listener {
         fun onSpeakingChanged(speaking: Boolean)
@@ -79,6 +84,7 @@ class VoiceOut(private val ctx: Context, private val prefs: Prefs, private val l
                 val text = id?.let { texts[it] }
                 NoxLog.d("VOIX", "Lecture de $id : ${text?.take(50)}")
                 main.post {
+                    if (firstSoundPending) { firstSoundPending = false; onFirstSound?.invoke() }
                     checkVolume()
                     setSpeaking(true)
                     if (text != null) FaceBrain.sentence(text, prefs.speechRate)
@@ -134,6 +140,8 @@ class VoiceOut(private val ctx: Context, private val prefs: Prefs, private val l
         inCodeBlock = false
         streamClosed = false
         streamActive = true
+        firstPiece = true
+        firstSoundPending = true
     }
 
     fun feed(chunk: String) {
@@ -193,6 +201,11 @@ class VoiceOut(private val ctx: Context, private val prefs: Prefs, private val l
                 i + 1 < sb.length && sb[i + 1].isWhitespace())
             if (isEnd && (i >= 24 || c == '\n')) return i
         }
+        // Début de réponse : on parle dès la première virgule plutôt qu'attendre la fin de la phrase
+        if (firstPiece) {
+            val comma = sb.indexOf(", ", FIRST_PIECE_MIN)
+            if (comma > 0) return comma
+        }
         // Phrase interminable : on coupe à une virgule pour garder la fluidité
         if (sb.length > 220) {
             val comma = sb.lastIndexOf(", ")
@@ -225,6 +238,8 @@ class VoiceOut(private val ctx: Context, private val prefs: Prefs, private val l
             .replace(Regex("\\s+"), " ")
             .trim()
         if (t.isEmpty() || t.none { it.isLetterOrDigit() }) return
+        firstPiece = false
+        Quiet.restore()
         val id = "nox-${seq++}"
         texts[id] = t
         pending++
@@ -290,5 +305,7 @@ class VoiceOut(private val ctx: Context, private val prefs: Prefs, private val l
 
     private companion object {
         const val INIT_TRIES = 3
+        /** Longueur minimale du premier morceau lu (évite « Oui, » tout seul). */
+        const val FIRST_PIECE_MIN = 30
     }
 }

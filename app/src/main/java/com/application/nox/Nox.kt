@@ -36,6 +36,7 @@ object Nox {
         chats = ChatStore(app)
         library = Library(app, store)
         FactsDb.load(app)
+        Quiet.recover(app)
         skills = Skills(app, library)
         skills.onUsed = { label -> ui?.onToolUsed(label) }
         skills.onSources = { list -> ui?.onSources(list) }

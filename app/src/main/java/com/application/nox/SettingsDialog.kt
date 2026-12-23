@@ -161,7 +161,7 @@ class SettingsDialog(private val a: MainActivity) {
             p.vision = vision.isChecked
             p.contextTokens = checkedTag(ctx)?.toIntOrNull() ?: 4096
             p.listenMode = checkedTag(listen) ?: "android"
-            p.patienceMs = checkedTag(patience)?.toIntOrNull() ?: 3000
+            p.patienceMs = checkedTag(patience)?.toIntOrNull() ?: 2000
             p.maxListenSec = checkedTag(maxL)?.toIntOrNull() ?: 90
             p.background = bg.isChecked
             p.bubble = bubble.isChecked
