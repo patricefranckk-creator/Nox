@@ -458,6 +458,12 @@ class MainActivity : Activity(), VoiceIn.Listener, VoiceOut.Listener, AudioCaptu
             toast("Copié")
         }
         override fun readAloud(m: ChatMsg) = voiceOut.speakAll(m.text)
+        override fun print(m: ChatMsg) = printAnswer(m)
+        override fun mail(m: ChatMsg) { if (!Diffusion.mail(this@MainActivity, null, Diffusion.title(m.text), m.text)) toast("Aucune appli de mail") }
+        override fun save(m: ChatMsg) {
+            val history = messages.toList()
+            Thread { val r = saveAnswer(m, history); main.post { toast(r.substringBefore(" Tu pourras")) } }.start()
+        }
         override fun edit(m: ChatMsg) {
             input.setText(m.text.removePrefix("📷 "))
             input.setSelection(input.text.length)
@@ -1238,6 +1244,18 @@ class MainActivity : Activity(), VoiceIn.Listener, VoiceOut.Listener, AudioCaptu
                     else "$name Voici ce que je retiens de toi :\n".trimStart() + facts.joinToString("\n") { "• $it" }, "mémoire")
             }
             Intents.ASK_ONLINE -> askOnline(hit.arg.ifBlank { prior.lastOrNull { it.fromUser }?.text ?: "" }, prior, l, explicit = true)
+            Intents.PRINT_LAST, Intents.MAIL_LAST, Intents.SAVE_LAST -> {
+                val m = prior.lastOrNull { !it.fromUser && it.text.isNotBlank() && !it.text.startsWith("⚠") }
+                when {
+                    m == null -> direct(l, "Il n'y a pas encore de réponse à ${when (hit.kind) { Intents.PRINT_LAST -> "imprimer"; Intents.MAIL_LAST -> "envoyer"; else -> "enregistrer" }}.", "diffusion")
+                    hit.kind == Intents.PRINT_LAST -> {
+                        main.post { printAnswer(m) }
+                        direct(l, "J'ouvre l'impression de « ${Diffusion.title(m.text)} » : choisis ton imprimante, ou « Enregistrer au format PDF ».", "impression")
+                    }
+                    hit.kind == Intents.MAIL_LAST -> direct(l, mailAnswer(m, hit.arg.trim().ifBlank { null }), "mail")
+                    else -> direct(l, saveAnswer(m, prior), "bibliothèque")
+                }
+            }
             Intents.KEEP_PAGE -> {
                 val pages = lastWeb.filter { it.text.length > 200 }
                 if (pages.isEmpty()) direct(l, "Fais d'abord une recherche sur internet, puis dis « retiens cette page ».", "bibliothèque")
@@ -1250,6 +1268,42 @@ class MainActivity : Activity(), VoiceIn.Listener, VoiceOut.Listener, AudioCaptu
             }
             else -> direct(l, "Je n'ai pas compris.", "?")
         }
+    }
+
+    // ------------------------------------------------------------ réponses vers l'extérieur
+
+    private fun printAnswer(m: ChatMsg) = Diffusion.print(this, Diffusion.title(m.text), m.text)
+
+    /** Prépare le mail dans l'appli de mail : c'est l'utilisateur qui appuie sur Envoyer. */
+    private fun mailAnswer(m: ChatMsg, to: String?): String {
+        val title = Diffusion.title(m.text)
+        if (to != null && checkSelfPermission(Manifest.permission.READ_CONTACTS) != PackageManager.PERMISSION_GRANTED && !to.contains('@')) {
+            main.post { requestPermissions(arrayOf(Manifest.permission.READ_CONTACTS), REQ_PERM) }
+            return "Pour trouver l'adresse de $to, j'ai besoin de tes contacts : accepte la demande, puis redemande-moi."
+        }
+        val address = to?.let { Diffusion.emailOf(this, it) }
+        main.post { if (!Diffusion.mail(this, address, title, m.text)) toast("Aucune appli de mail") }
+        NoxLog.i("DIFFUSION", "Mail préparé : « $title »" + (address?.let { " pour $it" } ?: ""))
+        return when {
+            address != null -> "J'ouvre ton appli de mail pour $to ($address), avec « $title » : vérifie, puis appuie sur Envoyer."
+            to != null -> "Je n'ai pas trouvé l'adresse de $to dans tes contacts : ajoute-la dans l'appli de mail, puis appuie sur Envoyer."
+            else -> "J'ouvre ton appli de mail avec « $title » : choisis le destinataire, puis appuie sur Envoyer."
+        }
+    }
+
+    /** La réponse devient une fiche de la bibliothèque ; la photo d'origine (si la question en avait une) va dans Images › Nox. */
+    private fun saveAnswer(m: ChatMsg, history: List<ChatMsg>): String {
+        val title = Diffusion.title(m.text)
+        val date = java.text.SimpleDateFormat("d MMMM yyyy", java.util.Locale.FRANCE).format(java.util.Date(m.time))
+        val i = history.indexOfLast { it === m }
+        // la photo d'un article, puis « écris tout l'article » : la photo est encore dans les derniers échanges
+        val fromPhoto = i > 0 && history.subList(maxOf(0, i - 6), i).any { it.fromUser && it.text.startsWith("📷") }
+        val photo = if (fromPhoto) lastPhoto?.let { Diffusion.savePhoto(this, it, title) } else null
+        val body = m.text + "\n\nEnregistré par Nox le $date." + (photo?.let { "\nPhoto d'origine : Images › Nox › $it" } ?: "")
+        library.addDocument("$title · $date", body)
+        NoxLog.i("DIFFUSION", "Réponse enregistrée dans la bibliothèque : « $title »" + (photo?.let { " + photo $it" } ?: ""))
+        return "C'est enregistré dans ta bibliothèque : « $title »." + (photo?.let { " La photo est rangée dans Images › Nox." } ?: "") +
+            " Tu pourras m'interroger dessus plus tard, même sans internet."
     }
 
     // ------------------------------------------------------------ relais en ligne

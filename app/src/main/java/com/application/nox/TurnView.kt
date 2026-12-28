@@ -24,6 +24,9 @@ class TurnView(private val a: Context, val msg: ChatMsg) : LinearLayout(a) {
         fun edit(m: ChatMsg)
         fun quickReply(text: String)
         fun openSources(m: ChatMsg) {}
+        fun print(m: ChatMsg) {}
+        fun mail(m: ChatMsg) {}
+        fun save(m: ChatMsg) {}
     }
 
     val body: TextView
@@ -136,6 +139,11 @@ class TurnView(private val a: Context, val msg: ChatMsg) : LinearLayout(a) {
         val acts = ArrayList<() -> Unit>()
         labels += "Copier"; acts += { actions?.copy(msg) }
         if (!msg.fromUser) { labels += "Relire à voix haute"; acts += { actions?.readAloud(msg) } }
+        if (!msg.fromUser) {
+            labels += "Imprimer / PDF"; acts += { actions?.print(msg) }
+            labels += "Envoyer par mail"; acts += { actions?.mail(msg) }
+            labels += "Enregistrer dans la bibliothèque"; acts += { actions?.save(msg) }
+        }
         if (msg.fromUser) { labels += "Modifier et renvoyer"; acts += { actions?.edit(msg) } }
         if (msg.sources.isNotEmpty()) { labels += "Voir les sources"; acts += { actions?.openSources(msg) } }
         NoxDialog.Builder(a).setItems(labels.toTypedArray()) { _, i -> acts[i]() }.show()

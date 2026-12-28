@@ -20,6 +20,15 @@ fun testIntents(): Int {
         Triple("Oublie que ma voiture est grise", 10, Intents.FORGET), Triple("Qu'est-ce que tu sais sur moi ?", 10, Intents.ABOUT_ME),
         Triple("Demande en ligne : qui a gagné le match hier ?", 10, Intents.ASK_ONLINE), Triple("En ligne : explique la blockchain", 10, Intents.ASK_ONLINE),
         Triple("Rappelle-moi dans 10 minutes d'appeler Paul", 10, null),
+        Triple("Imprime-le", 10, Intents.PRINT_LAST), Triple("Imprime la synthèse", 10, Intents.PRINT_LAST),
+        Triple("Tu peux l'imprimer ?", 10, Intents.PRINT_LAST), Triple("Fais-en un PDF", 10, Intents.PRINT_LAST),
+        Triple("Mets-le en PDF", 10, Intents.PRINT_LAST), Triple("Imprime une photo de chat", 10, null),
+        Triple("Envoie-le par mail", 10, Intents.MAIL_LAST), Triple("Envoie la synthèse par mail à Sophie", 10, Intents.MAIL_LAST),
+        Triple("Tu peux me l'envoyer par mail ?", 10, Intents.MAIL_LAST), Triple("Envoie-le à Paul par e-mail", 10, Intents.MAIL_LAST),
+        Triple("Envoie un mail à Paul", 10, null), Triple("Envoie un SMS à Paul", 10, null),
+        Triple("Enregistre-le", 10, Intents.SAVE_LAST), Triple("Garde l'article dans ma bibliothèque", 10, Intents.SAVE_LAST),
+        Triple("Mets-le dans ta mémoire", 10, Intents.SAVE_LAST), Triple("Tu peux l'enregistrer ?", 10, Intents.SAVE_LAST),
+        Triple("Mets-le", 10, null), Triple("Garde la pêche", 10, null), Triple("Enregistre un rendez-vous demain", 10, null),
     )
     var bad = 0
     for ((text, hour, want) in cases) {

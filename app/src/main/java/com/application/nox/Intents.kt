@@ -20,6 +20,10 @@ object Intents {
     const val FORGET = "memoire_oublie"
     const val ABOUT_ME = "memoire_moi"
     const val ASK_ONLINE = "en_ligne"
+    /** Actions sur la dernière réponse de Nox : imprimer (ou PDF), envoyer par mail (arg = destinataire), enregistrer. */
+    const val PRINT_LAST = "reponse_imprimer"
+    const val MAIL_LAST = "reponse_mail"
+    const val SAVE_LAST = "reponse_enregistrer"
 
     /** Langue de l'interprète : nom affiché, code de reconnaissance vocale, nom anglais pour la traduction. */
     data class Lang(val name: String, val tag: String, val english: String)
@@ -49,6 +53,37 @@ object Intents {
     private val REMEMBER_RX = Regex("^(?:retiens|retenir|souviens-toi|souviens toi|rappelle-toi|n'oublie pas|memorise|garde en memoire|enregistre dans ta memoire|mets dans ta memoire)(?: bien)?(?: que | qu'|\\s*:\\s*)(.+)$")
     private val FORGET_RX = Regex("^(?:oublie|efface de ta memoire|retire de ta memoire)(?: que | qu'| ce que je t'ai dit (?:sur|a propos de|au sujet de) |\\s*:\\s*)(.+)$")
     private val ABOUT_ME_RX = Regex("^(?:qu'est-ce que tu sais (?:de|sur) moi|que sais-tu (?:de|sur) moi|tu sais quoi (?:de|sur) moi|qu'as-tu retenu(?: (?:sur|de) moi)?|qu'est-ce que tu as retenu(?: (?:sur|de) moi)?|montre(?:-moi)? (?:ta memoire|tes souvenirs)|tes souvenirs(?: sur moi)?|ta memoire)$")
+    /** Ce que désigne la phrase : la dernière réponse (« ça », « la synthèse », « l'article »…). */
+    private const val REF = "(?:ca|cela|ceci|tout ca|tout|la reponse|ta reponse|cette reponse|ta derniere reponse|la synthese|cette synthese|ta synthese|" +
+        "le resume|ce resume|ton resume|l'article|cet article|le texte|ce texte|la recette|cette recette|la liste|cette liste|ta traduction|la traduction)"
+    private const val OBJ = "(?:[- ](?:le|la|les|moi|lui|nous)){0,2}"
+    /** « (tu peux) me l'envoyer », « l'imprimer » : pronoms placés avant l'infinitif. */
+    private const val PRON = "(?:(?:me|nous) )?(?:l'|les )?"
+    private const val PLEASE = "(?: (?:s'il te plait|stp|merci))?"
+    private val PRINT_RX = listOf(
+        Regex("^$PRON(?:imprime|imprimes|imprimer|lance l'impression)$OBJ(?: (?:de )?$REF)?$PLEASE$"),
+        Regex("^(?:fais|fait|cree|genere)(?:[- ](?:moi|en|m'en))? un pdf(?: (?:de|avec|a partir de) $REF)?$PLEASE$"),
+        Regex("^$PRON(?:mets|met|exporte|enregistre|sauvegarde|transforme|convertis)$OBJ(?: $REF)? (?:en|au format|sous forme de) pdf$PLEASE$"),
+    )
+    private const val BY_MAIL = "(?:par (?:e ?mail|e-mail|mail|courriel|courrier electronique)|en mail|dans un mail)"
+    private val MAIL_RX = listOf(
+        Regex("^$PRON(?:envoie|envoies|envoyer|transmets|transfere|expedie|partage)$OBJ(?: $REF)? $BY_MAIL(?: (?:a|pour) (.+?))?$PLEASE$"),
+        Regex("^$PRON(?:envoie|envoies|envoyer|transmets|transfere|expedie)$OBJ(?: $REF)? a (.+?) $BY_MAIL$PLEASE$"),
+        Regex("^(?:envoie|fais|ecris|redige|prepare)(?:[- ]moi)? un (?:e ?mail|e-mail|mail|courriel) avec $REF(?: (?:a|pour) (.+?))?$PLEASE$"),
+    )
+    private const val TO_LIBRARY = "(?: (?:dans|a|en|parmi) (?:ta|la|ma|mes|tes|les) (?:memoire|bibliotheque|fiches?|notes|documents))"
+    private val SAVE_RX = Regex("^($PRON)(enregistre|enregistrer|sauvegarde|sauvegarder|garde|garder|conserve|conserver|archive|archiver|memorise|memoriser|" +
+        "ajoute|ajouter|mets|met|mettre|range|ranger|classe|classer|retiens)($OBJ)(?: ($REF))?($TO_LIBRARY)?$PLEASE$")
+    /** Verbes qui suffisent seuls (« garde-le ») ; les autres demandent une destination (« mets-le dans ma bibliothèque »). */
+    private val SAVE_ALONE = setOf("enregistre", "enregistrer", "sauvegarde", "sauvegarder", "garde", "garder", "conserve", "conserver", "archive", "archiver", "memorise", "memoriser")
+
+    private fun saveLast(f: String): Boolean {
+        val m = SAVE_RX.matchEntire(f) ?: return false
+        val (pron, verb, obj, ref, dest) = m.destructured
+        if (pron.isBlank() && obj.isBlank() && ref.isBlank()) return false
+        return dest.isNotBlank() || verb in SAVE_ALONE
+    }
+
     private val ONLINE_RX = Regex("^(?:demande|pose la question|pose-la)(?: (?:en ligne|a l'ia en ligne|a groq|a gemini|a openrouter|au cloud|sur le cloud))\\s*[:,]?\\s*(.+)$|^en ligne\\s*[:,]\\s*(.+)$")
 
     /**
@@ -77,6 +112,14 @@ object Intents {
             if (rest.isBlank() || LANGS.any { Regex("\\b${it.name}\\b").containsMatchIn(rest) }) return Hit(INTERPRETER, lang.name)
         }
         if (f.length < 90 && KEEP.containsMatchIn(f)) return Hit(KEEP_PAGE)
+        if (f.length < 120) {
+            if (PRINT_RX.any { it.matches(f) }) return Hit(PRINT_LAST)
+            for (rx in MAIL_RX) rx.matchEntire(f)?.let { m ->
+                val to = m.groups[1]
+                return Hit(MAIL_LAST, if (to == null) "" else original(raw, full, p + lead, to.range.first, to.value).let { o -> o.take(to.value.length) })
+            }
+            if (saveLast(f)) return Hit(SAVE_LAST)
+        }
         if (ABOUT_ME_RX.matches(f)) return Hit(ABOUT_ME)
         REMEMBER_RX.matchEntire(f)?.let { m -> return Hit(REMEMBER, original(raw, full, p + lead, m.groups[1]!!.range.first, m.groupValues[1])) }
         FORGET_RX.matchEntire(f)?.let { m -> return Hit(FORGET, original(raw, full, p + lead, m.groups[1]!!.range.first, m.groupValues[1])) }
