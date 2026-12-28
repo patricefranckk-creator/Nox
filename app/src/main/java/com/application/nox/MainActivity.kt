@@ -795,12 +795,17 @@ class MainActivity : Activity(), VoiceIn.Listener, VoiceOut.Listener, AudioCaptu
                 view.render(); view.refreshFooter()
                 voicePage.answer(reply.text)
                 statsLine.text = stats
+                memoAsk?.let { (q, oral) ->
+                    memoAsk = null
+                    if (stats.contains("tok/s") && !reply.text.contains("⚠") && !Intents.uncertain(reply.text)) memo.put(q, oral, reply.text)
+                }
                 if (prefs.rememberChats && stats != "interrompu" && !stats.startsWith(LIBRARY_ANSWER)) library.addExchange(userMsg.text.removePrefix("🎙 ").removePrefix("📷 "), reply.text)
                 finishTurn(speak)
                 if (text != null && image == null) relayIfUnsure(text, reply.text, stats, prior)
             }
 
             override fun onError(msg: String) {
+                memoAsk = null
                 finalUi()
                 voicePage.notice("⚠ $msg")
                 reply.text = if (reply.text.isBlank()) "⚠ $msg" else reply.text + "\n\n⚠ $msg"
@@ -824,6 +829,7 @@ class MainActivity : Activity(), VoiceIn.Listener, VoiceOut.Listener, AudioCaptu
     private fun quickAnswer(text: String): Pair<String, String>? {
         val hour = java.util.Calendar.getInstance().get(java.util.Calendar.HOUR_OF_DAY)
         if (Intents.detect(text, hour) != null || Cloud.imageRequest(text) != null) return null
+        Smalltalk.answer(text, hour, prefs.userName)?.let { prefs.tally("$WITHOUT_GEMMA petite conversation"); return it to "petite conversation" }
         Router.timeAnswer(text)?.let { prefs.tally("$WITHOUT_GEMMA horloge"); return it to "horloge du téléphone" }
         Experts.answer(text)?.let { prefs.tally("$WITHOUT_GEMMA ${it.label}"); return it.text to it.label }
         Experts.weather(text)?.let { ask ->
@@ -843,6 +849,11 @@ class MainActivity : Activity(), VoiceIn.Listener, VoiceOut.Listener, AudioCaptu
             }
         }
         if (prefs.webSearch && WebSearch.queryOf(text) != null || Intents.libraryQuery(text) != null) return null
+        memo.get(text, turnFromVoice)?.let { hit ->
+            prefs.tally("$WITHOUT_GEMMA mémoire des réponses")
+            main.post { lastMemo = text to turnFromVoice }
+            return hit.answer to memoLabel(hit.at)
+        }
         val facts = Facts.answer(text)?.takeIf { it.context == null } ?: return null
         prefs.tally("$WITHOUT_GEMMA encyclopédie")
         main.post { lastFacts = facts.more }
@@ -853,6 +864,10 @@ class MainActivity : Activity(), VoiceIn.Listener, VoiceOut.Listener, AudioCaptu
     private var lastLibrary: Pair<String, List<Library.Hit>>? = null
     /** Fiche de la dernière réponse de l'encyclopédie de poche, pour « dis-m'en plus ». */
     private var lastFacts: String? = null
+    /** Mémoire des réponses : question en cours à garder si Gemma y répond bien, et dernière réponse redonnée. */
+    private val memo by lazy { Memo(java.io.File(filesDir, "reponses.txt")) }
+    @Volatile private var memoAsk: Pair<String, Boolean>? = null
+    private var lastMemo: Pair<String, Boolean>? = null
     @Volatile private var routing = false
     /** Pages lues par la dernière recherche internet (pour « retiens cette page »). */
     @Volatile private var lastWeb: List<WebSearch.Result> = emptyList()
@@ -956,8 +971,26 @@ class MainActivity : Activity(), VoiceIn.Listener, VoiceOut.Listener, AudioCaptu
         routing = true
         val factsSheet = lastFacts
         lastFacts = null
+        val again = lastMemo?.takeIf { Memo.isReask(text) }
+        lastMemo = null
         Thread {
-            val toModel: () -> Unit = { prefs.tally(GEMMA); main.post { routing = false; lastLibrary = null; engine.send(text, prior, l, hint = Intents.toolHint(text), rag = !spoken, oral = spoken); refreshAction() } }
+            val ask: (String, Boolean) -> Unit = { q, keep ->
+                prefs.tally(GEMMA)
+                main.post {
+                    routing = false; lastLibrary = null
+                    memoAsk = if (keep) q to spoken else null
+                    engine.send(q, prior, l, hint = Intents.toolHint(q), rag = !spoken, oral = spoken); refreshAction()
+                }
+            }
+            val toModel: () -> Unit = {
+                val hit = try { memo.get(text, spoken) } catch (t: Throwable) { NoxLog.w("ROUTE", "Mémoire des réponses illisible : ${t.message}"); null }
+                if (hit == null) ask(text, Memo.key(text, spoken) != null) else {
+                    prefs.tally("$WITHOUT_GEMMA mémoire des réponses")
+                    NoxLog.p("ROUTE", "Mémoire des réponses : question déjà posée, réponse redonnée sans Gemma")
+                    main.post { lastMemo = text to spoken }
+                    direct(l, hit.answer, memoLabel(hit.at))
+                }
+            }
             try {
                 val hour = java.util.Calendar.getInstance().get(java.util.Calendar.HOUR_OF_DAY)
                 interp?.let { lang ->
@@ -965,7 +998,14 @@ class MainActivity : Activity(), VoiceIn.Listener, VoiceOut.Listener, AudioCaptu
                     else interpret(text, lang, l)
                     return@Thread
                 }
+                again?.let { (q, _) ->
+                    NoxLog.i("ROUTE", "« Redemande » : la réponse gardée est oubliée, Gemma répond à nouveau")
+                    memo.forget(q, spoken)
+                    ask(q, true)
+                    return@Thread
+                }
                 Intents.detect(text, hour)?.let { hit -> prefs.tally("$WITHOUT_GEMMA phrase spéciale"); special(hit, prior, l); return@Thread }
+                Smalltalk.answer(text, hour, prefs.userName)?.let { prefs.tally("$WITHOUT_GEMMA petite conversation"); direct(l, it, "petite conversation"); return@Thread }
                 // « Crée une image de… » dans le chat local : dessin sur le téléphone, sans internet
                 Cloud.imageRequest(text)?.let { subject -> prefs.tally("$WITHOUT_GEMMA dessin"); localImage(text, subject, view, l); return@Thread }
                 val clock = Router.timeAnswer(text)
@@ -1464,8 +1504,11 @@ class MainActivity : Activity(), VoiceIn.Listener, VoiceOut.Listener, AudioCaptu
     }
 
     /** Question qu'un spécialiste sait déjà traiter : inutile d'attendre la fin du silence. */
+    private fun memoLabel(at: Long) =
+        "mémoire des réponses · déjà répondu le ${java.text.SimpleDateFormat("d MMMM", java.util.Locale.FRANCE).format(java.util.Date(at))} · dis « redemande » pour une nouvelle réponse"
+
     private fun isComplete(t: String): Boolean = interp == null && try {
-        Router.timeAnswer(t) != null || Experts.answer(t) != null || Experts.weather(t) != null ||
+        Smalltalk.answer(t, 12) != null || Router.timeAnswer(t) != null || Experts.answer(t) != null || Experts.weather(t) != null ||
             (prefs.skillsEnabled && Commands.match(t) != null) || Facts.answer(t) != null
     } catch (_: Throwable) { false }
 

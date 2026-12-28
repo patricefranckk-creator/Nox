@@ -67,5 +67,6 @@ fun main() {
     bad += testResources()
     bad += testExperts()
     bad += testFacts()
+    bad += testMemo()
     if (bad > 0) kotlin.system.exitProcess(1)
 }
