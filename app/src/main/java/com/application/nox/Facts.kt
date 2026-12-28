@@ -131,7 +131,8 @@ object Facts {
         a("altitude|culmine|haut(?:e)? (?:est|fait|mesure)|hauteur|quelle taille|mesure combien|haut comment", "Altitude", "Hauteur"),
         a("monnaie|quelle devise utilise|paie t on avec", "Monnaie"),
         a("devise", "Devise", "Monnaie"),
-        a("langues? officielles?|quelles? langues? (?:parle t on|on parle|parlent|parle)|langue parlee", "Langue officielle", "Langues", "Langue"),
+        a("langues? officielles?|quelles? langues? (?:parle t on|on parle|parlent|parle)|langue parlee|(?:quelle est |c est quoi )?(?:la|leur) langue (?:des|du|de la|de l|de|d)",
+            "Langue officielle", "Langues", "Langue"),
         a("hymne", "Hymne"),
         a("indicatif", "Indicatif téléphonique"),
         a("(?:nom de )?domaine internet|extension internet", "Domaine internet"),
@@ -205,7 +206,7 @@ object Facts {
         a("cepages?", "Cépages"),
         a("origine|d ou vient|vient d ou|vient de quel pays", "Origine"),
         a("quand (?:fete t on|souhaite t on|est la fete)|fete (?:le|la|les|des)|fete quand|date de la fete|jour de la fete", "Fête", "Date"),
-        a("religion", "Religion"),
+        a("religion", "Religion", "Religions"),
         a("pantheon", "Panthéon"),
         a("dieu de quoi|deesse de quoi|dieu de|deesse de|domaine", "Domaine"),
         a("parti politique|quel parti|parti", "Parti"),
@@ -407,7 +408,7 @@ object Facts {
 
     /** key nul : la grandeur « naturelle » du nom (taille d'un pays, altitude d'un sommet, longueur d'un fleuve…). */
     private val ADJS = listOf(
-        Adj("peuplee?s?|habitee?s?", "Population", true),
+        Adj("peuplee?s?|habitee?s?|nombreux|nombreuses?", "Population", true),
         Adj("grande?s?|vastes?|etendue?s?|gros|grosses?", null, true),
         Adj("petite?s?", null, false),
         Adj("hautes?|haut|elevee?s?", "*hauteur", true),
