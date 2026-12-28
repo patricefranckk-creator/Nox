@@ -61,7 +61,7 @@ class VoiceIn(private val ctx: Context, private val listener: Listener) {
         if (!active || ready) return@Runnable
         NoxLog.w("VOIX", "Reconnaissance Android muette depuis ${READY_TIMEOUT_MS} ms (sur l'appareil=$onDevice)")
         try { recognizer?.cancel() } catch (_: Throwable) {}
-        Quiet.restoreSoon()
+        closed()
         if (!triedFallback) {
             triedFallback = true
             build(preferOnDevice = !onDevice)
@@ -115,6 +115,7 @@ class VoiceIn(private val ctx: Context, private val listener: Listener) {
         active = true
         ready = false
         Quiet.hush(ctx)
+        if (!open) { open = true; Quiet.opened(ctx) }
         startedAt = System.currentTimeMillis()
         NoxLog.d("VOIX", "Écoute Android lancée (sur l'appareil=$onDevice, patience $patienceMs ms)")
         main.removeCallbacks(watchdog)
@@ -123,8 +124,18 @@ class VoiceIn(private val ctx: Context, private val listener: Listener) {
             recognizer?.startListening(intent())
         } catch (t: Throwable) {
             active = false
+            closed()
             listener.onVoiceError("Micro indisponible : ${t.message}")
         }
+    }
+
+    /** Micro ouvert pour ce message (une vibration à l'ouverture, deux à la fermeture, une seule fois chacune). */
+    private var open = false
+
+    private fun closed() {
+        if (!open) return
+        open = false
+        Quiet.closed(ctx)
     }
 
     /** Rend tout ce qui a été entendu depuis le début du message. */
@@ -133,7 +144,7 @@ class VoiceIn(private val ctx: Context, private val listener: Listener) {
         main.removeCallbacks(watchdog)
         active = false
         continuing = false
-        Quiet.restoreSoon()
+        closed()
         val t = heard.toString().trim()
         heard.setLength(0)
         if (t.isEmpty()) listener.onNothing() else listener.onFinal(t)
@@ -146,7 +157,7 @@ class VoiceIn(private val ctx: Context, private val listener: Listener) {
         continuing = false
         if (!active) return
         active = false
-        Quiet.restoreSoon()
+        closed()
         NoxLog.d("VOIX", "Écoute Android annulée")
         try { recognizer?.cancel() } catch (_: Throwable) {}
     }
@@ -165,6 +176,7 @@ class VoiceIn(private val ctx: Context, private val listener: Listener) {
         main.removeCallbacks(watchdog)
         main.removeCallbacks(gap)
         active = false
+        open = false
         Quiet.restore()
         recognizer?.destroy()
         recognizer = null
@@ -228,7 +240,7 @@ class VoiceIn(private val ctx: Context, private val listener: Listener) {
             }
             continuing = false
             active = false
-            Quiet.restoreSoon()
+            closed()
             if (error != SpeechRecognizer.ERROR_NO_MATCH && error != SpeechRecognizer.ERROR_SPEECH_TIMEOUT && error != SpeechRecognizer.ERROR_CLIENT)
                 NoxLog.w("VOIX", "Reconnaissance Android : erreur $error (sur l'appareil=$onDevice)")
             else NoxLog.d("VOIX", "Reconnaissance : rien compris (code $error)")

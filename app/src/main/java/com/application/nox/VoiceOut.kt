@@ -182,6 +182,7 @@ class VoiceOut(private val ctx: Context, private val prefs: Prefs, private val l
         streamClosed = true
         streamActive = false
         buffer.setLength(0)
+        held.clear()
         pending = 0
         texts.clear()
         FaceBrain.silent()
@@ -239,10 +240,23 @@ class VoiceOut(private val ctx: Context, private val prefs: Prefs, private val l
             .trim()
         if (t.isEmpty() || t.none { it.isLetterOrDigit() }) return
         firstPiece = false
-        Quiet.restore()
+        pending++
+        // le micro vient de se couper : on parle une fois les sons rendus (après le bip de fin d'Android)
+        if (Quiet.isMuted || held.isNotEmpty()) {
+            if (held.isEmpty()) Quiet.whenOpen { val l = held.toList(); held.clear(); l.forEach(::say) }
+            held += t
+            return
+        }
+        say(t)
+    }
+
+    /** Phrases prêtes, en attente que les sons coupés pendant l'écoute soient rendus. */
+    private val held = ArrayList<String>()
+
+    /** Envoie une phrase (déjà comptée dans [pending]) à la synthèse. */
+    private fun say(t: String) {
         val id = "nox-${seq++}"
         texts[id] = t
-        pending++
         val r = if (reviving) TextToSpeech.ERROR else tts.speak(t, TextToSpeech.QUEUE_ADD, Bundle(), id)
         if (r != TextToSpeech.SUCCESS) {
             // la synthèse de Google a souvent été fermée par Android pendant une longue absence :

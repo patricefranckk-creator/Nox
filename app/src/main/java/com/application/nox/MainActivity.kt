@@ -1476,7 +1476,7 @@ class MainActivity : Activity(), VoiceIn.Listener, VoiceOut.Listener, AudioCaptu
 
     // ---- oreille native (AudioCapture)
 
-    override fun onCaptureStarted() = setMode(NeuronView.State.LISTENING, "Je t'écoute… touche Nox quand tu as fini")
+    override fun onCaptureStarted() { Quiet.opened(this); setMode(NeuronView.State.LISTENING, "Je t'écoute… touche Nox quand tu as fini") }
     override fun onCaptureLevel(level: Float) { voicePage.setLevel(level); neuron.setLevel(level) }
     override fun onCaptureElapsed(speechMs: Long) {
         val s = speechMs / 1000
@@ -1484,12 +1484,13 @@ class MainActivity : Activity(), VoiceIn.Listener, VoiceOut.Listener, AudioCaptu
     }
 
     override fun onCaptured(wav: List<ByteArray>, durationMs: Long) {
+        Quiet.closed(this)
         voicePage.setLevel(0f)
         turnFromVoice = true
         sendAudio(wav, durationMs)
     }
-    override fun onCaptureNothing() = onNothing()
-    override fun onCaptureError(msg: String) = onVoiceError(msg)
+    override fun onCaptureNothing() { Quiet.closed(this); onNothing() }
+    override fun onCaptureError(msg: String) { Quiet.closed(this); onVoiceError(msg) }
 
     override fun onListening() {
         setMode(NeuronView.State.LISTENING, if (voiceIn?.isOnDevice == true) "Je t'écoute… (reconnaissance locale)" else "Je t'écoute…")
