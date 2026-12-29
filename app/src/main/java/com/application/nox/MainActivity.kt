@@ -1244,6 +1244,7 @@ class MainActivity : Activity(), VoiceIn.Listener, VoiceOut.Listener, AudioCaptu
                     else "$name Voici ce que je retiens de toi :\n".trimStart() + facts.joinToString("\n") { "• $it" }, "mémoire")
             }
             Intents.ASK_ONLINE -> askOnline(hit.arg.ifBlank { prior.lastOrNull { it.fromUser }?.text ?: "" }, prior, l, explicit = true)
+            Intents.MEMORY_REVIEW -> direct(l, memoryReview(), "mémoire")
             Intents.PRINT_LAST, Intents.MAIL_LAST, Intents.SAVE_LAST -> {
                 val m = prior.lastOrNull { !it.fromUser && it.text.isNotBlank() && !it.text.startsWith("⚠") }
                 when {
@@ -1268,6 +1269,32 @@ class MainActivity : Activity(), VoiceIn.Listener, VoiceOut.Listener, AudioCaptu
             }
             else -> direct(l, "Je n'ai pas compris.", "?")
         }
+    }
+
+    /** Ce que Nox garde vraiment : souvenirs, dernières fiches de la bibliothèque, chiffres. */
+    private fun memoryReview(): String {
+        val sb = StringBuilder()
+        val facts = Nox.skills.memory.all()
+        val name = prefs.userName.takeIf { it.isNotBlank() }
+        sb.append("**Ce que je sais de toi**\n")
+        if (name != null) sb.append("• Tu t'appelles $name.\n")
+        if (facts.isEmpty() && name == null) sb.append("Rien encore : dis-moi par exemple « retiens que je travaille à l'IME ».\n")
+        facts.forEach { sb.append("• ").append(it).append('\n') }
+        val day = java.text.SimpleDateFormat("d MMMM", java.util.Locale.FRANCE)
+        val all = library.sources()
+        val kept = all.filter { it.kind != Library.Kind.CHAT && it.kind != Library.Kind.FREEKIPEDIA }
+        sb.append("\n**Enregistré récemment**\n")
+        if (kept.isEmpty()) sb.append("Rien encore : dis « enregistre-le » après une réponse, ou « note : … ».\n")
+        kept.take(REVIEW_RECENT).forEach { sb.append("• ").append(it.title.substringBefore(" · ").take(80)).append(" · ").append(day.format(java.util.Date(it.time))).append('\n') }
+        if (kept.size > REVIEW_RECENT) sb.append("… et ${kept.size - REVIEW_RECENT} autres.\n")
+        val count = { k: Library.Kind -> all.count { it.kind == k } }
+        val encyclo = FactsDb.current
+        sb.append("\n**En chiffres**\n")
+            .append("• Bibliothèque : ${count(Library.Kind.DOC)} documents et fiches, ${count(Library.Kind.NOTE)} listes, ${count(Library.Kind.FREEKIPEDIA)} fiches Freekipedia\n")
+            .append("• Conversations gardées : ${count(Library.Kind.CHAT)} journées\n")
+            .append("• Mémoire des réponses : ${memo.size()} questions\n")
+            .append("• Encyclopédie de poche : ").append(encyclo?.let { "${Facts.num(it.subjects.toDouble())} sujets" } ?: "pas installée")
+        return sb.toString()
     }
 
     // ------------------------------------------------------------ réponses vers l'extérieur
@@ -1783,6 +1810,8 @@ class MainActivity : Activity(), VoiceIn.Listener, VoiceOut.Listener, AudioCaptu
         /** Durée de l'écran de démarrage (un toucher le passe). */
         /** Une question sur « la photo » reste rattachée à la dernière image pendant 10 minutes. */
         private const val PHOTO_FOLLOW_MS = 10 * 60_000L
+        /** Fiches récentes citées dans le point sur la mémoire. */
+        private const val REVIEW_RECENT = 10
         const val SPLASH_MS = 10_000L
         /** Envoyé par Freekipedia (« Envoyer à Nox ») avec le fichier .db en données. */
         const val ACTION_IMPORT_FREEKIPEDIA = "com.application.nox.IMPORTER_FREEKIPEDIA"

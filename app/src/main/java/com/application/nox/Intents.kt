@@ -21,6 +21,8 @@ object Intents {
     const val ABOUT_ME = "memoire_moi"
     const val ASK_ONLINE = "en_ligne"
     /** Actions sur la dernière réponse de Nox : imprimer (ou PDF), envoyer par mail (arg = destinataire), enregistrer. */
+    /** Point complet sur ce que Nox garde : souvenirs, dernières fiches, chiffres. */
+    const val MEMORY_REVIEW = "memoire_point"
     const val PRINT_LAST = "reponse_imprimer"
     const val MAIL_LAST = "reponse_mail"
     const val SAVE_LAST = "reponse_enregistrer"
@@ -84,6 +86,13 @@ object Intents {
         return dest.isNotBlank() || verb in SAVE_ALONE
     }
 
+    private val REVIEW_RX = Regex("^(?:(?:fais|fait|donne|dresse)(?:[- ]moi)? (?:un |le |l')?(?:point|bilan|etat des lieux|resume|recap|recapitulatif|tour)|" +
+        "(?:un |le )?(?:point|bilan|etat des lieux|recap)) (?:sur|de) (?:ta|tes|la|ma|mes) (?:memoire|souvenirs|fiches|bibliotheque|enregistrements)$|" +
+        "^(?:qu'est[- ]ce que tu as|qu'as[- ]tu|tu as quoi|t'as quoi) (?:en memoire|dans ta memoire|enregistre|retenu|garde|memorise)(?: (?:recemment|dernierement|en ce moment|jusqu'ici))?$|" +
+        "^(?:liste|montre|affiche|donne)(?:[- ]moi)? (?:mes|tes|les) (?:fiches|documents|enregistrements)(?: recentes?| recents| dernieres?)?$|" +
+        "^(?:que contient|qu'y a[- ]t[- ]il dans|qu'est[- ]ce qu'il y a dans|quoi de neuf dans) (?:ta|la|ma) (?:memoire|bibliotheque)$|" +
+        "^(?:ta memoire|montre(?:[- ]moi)? ta memoire|ton etat de memoire)$")
+
     private val ONLINE_RX = Regex("^(?:demande|pose la question|pose-la)(?: (?:en ligne|a l'ia en ligne|a groq|a gemini|a openrouter|au cloud|sur le cloud))\\s*[:,]?\\s*(.+)$|^en ligne\\s*[:,]\\s*(.+)$")
 
     /**
@@ -120,6 +129,7 @@ object Intents {
             }
             if (saveLast(f)) return Hit(SAVE_LAST)
         }
+        if (REVIEW_RX.matches(f)) return Hit(MEMORY_REVIEW)
         if (ABOUT_ME_RX.matches(f)) return Hit(ABOUT_ME)
         REMEMBER_RX.matchEntire(f)?.let { m -> return Hit(REMEMBER, original(raw, full, p + lead, m.groups[1]!!.range.first, m.groupValues[1])) }
         FORGET_RX.matchEntire(f)?.let { m -> return Hit(FORGET, original(raw, full, p + lead, m.groups[1]!!.range.first, m.groupValues[1])) }
