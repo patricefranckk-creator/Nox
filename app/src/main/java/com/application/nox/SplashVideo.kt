@@ -7,10 +7,11 @@ import android.view.Surface
 import android.view.TextureView
 
 /**
- * Vidéo d'allumage de l'écran de démarrage (assets/holo/nox_startup.mp4) : jouée une fois, sans son,
- * figée sur sa dernière image. Décodage matériel, tout est libéré à la fermeture de l'écran.
+ * Une vidéo jouée une fois, sans son, figée sur sa dernière image : l'allumage de l'écran de démarrage
+ * (assets/holo/nox_startup.mp4 par défaut) ou la fermeture de Nox. Décodage matériel, tout est libéré
+ * à la fermeture de l'écran. [onEnd] est appelé à la fin de la vidéo, ou tout de suite si elle est illisible.
  */
-class SplashVideo(ctx: Context) {
+class SplashVideo(ctx: Context, private val clip: HoloAssets.Clip? = null, private val onEnd: (() -> Unit)? = null) {
 
     val view = TextureView(ctx).apply { isOpaque = false }
     private val assets = ctx.assets
@@ -42,16 +43,20 @@ class SplashVideo(ctx: Context) {
         try {
             val p = MediaPlayer()
             player = p
-            assets.openFd(ASSET).use { fd -> p.setDataSource(fd.fileDescriptor, fd.startOffset, fd.length) }
+            val f = clip?.file
+            if (f != null) p.setDataSource(f.absolutePath)
+            else assets.openFd(clip?.asset ?: ASSET).use { fd -> p.setDataSource(fd.fileDescriptor, fd.startOffset, fd.length) }
             p.setSurface(s)
             p.isLooping = false
             p.setVolume(0f, 0f)
             p.setOnVideoSizeChangedListener { _, w, h -> HoloView.cropCenter(view, w, h) }
             p.setOnPreparedListener { it.start() }
-            p.setOnErrorListener { _, what, extra -> NoxLog.w("SPLASH", "Vidéo d'allumage illisible ($what/$extra)"); true }
+            p.setOnCompletionListener { onEnd?.invoke() }
+            p.setOnErrorListener { _, what, extra -> NoxLog.w("SPLASH", "Vidéo ${clip?.name ?: "d'allumage"} illisible ($what/$extra)"); onEnd?.invoke(); true }
             p.prepareAsync()
         } catch (t: Throwable) {
-            NoxLog.w("SPLASH", "Vidéo d'allumage indisponible : ${t.message}")
+            NoxLog.w("SPLASH", "Vidéo ${clip?.name ?: "d'allumage"} indisponible : ${t.message}")
+            onEnd?.invoke()
         }
     }
 

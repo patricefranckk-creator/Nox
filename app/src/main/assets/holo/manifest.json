@@ -15,23 +15,28 @@
   "states": {
     "startup": {
       "file": "nox_startup.mp4",
-      "duration_s": 9,
+      "duration_s": 6.25,
       "loop": false
     },
     "listening": {
       "file": "nox_listening.mp4",
-      "duration_s": 9,
+      "duration_s": 3.4,
       "loop": true
     },
     "thinking": {
       "file": "nox_thinking.mp4",
-      "duration_s": 8.5,
+      "duration_s": 2.8,
       "loop": true
     },
     "speaking": {
       "file": "nox_speaking.mp4",
-      "duration_s": 8.5,
+      "duration_s": 6,
       "loop": true
+    },
+    "closing": {
+      "file": "nox_closing.mp4",
+      "duration_s": 2.75,
+      "loop": false
     }
   },
   "state_priority": [
@@ -40,5 +45,5 @@
     "listening"
   ],
   "startup_next": "current_state",
-  "notes": "Manifest descriptif; adapter aux états réels de Nox. Aucun lip-sync en temps réel."
+  "notes": "Nox argenté. Boucles provisoires tirées des vidéos d'allumage et de fermeture ; aucun lip-sync en temps réel."
 }

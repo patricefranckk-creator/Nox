@@ -14,7 +14,7 @@ import java.io.File
 import java.util.zip.ZipInputStream
 
 /**
- * Pack vidéo « Hologramme HQ » : quatre vidéos carrées sur fond noir, une par état de Nox, plus un
+ * Pack vidéo « Hologramme HQ » : des vidéos carrées sur fond noir, une par état de Nox (et la fermeture), plus un
  * manifeste JSON. Le pack d'origine est livré dans l'APK (assets/holo) ; un pack importé (ZIP choisi
  * par l'utilisateur) le remplace. Rien ne passe par Gemma.
  */
@@ -23,12 +23,13 @@ object HoloAssets {
     const val DEFAULT_TRANSITION_MS = 250L
 
     /** États reconnus, dans l'ordre de lecture du manifeste. */
-    val STATES = listOf("startup", "idle", "listening", "thinking", "speaking")
+    val STATES = listOf("startup", "idle", "listening", "thinking", "speaking", "closing")
     private val ALIASES = mapOf(
         "demarrage" to "startup", "boot" to "startup", "intro" to "startup", "start" to "startup",
         "repos" to "idle", "attente" to "idle", "ecoute" to "listening", "listen" to "listening",
         "reflexion" to "thinking", "think" to "thinking", "processing" to "thinking",
         "parole" to "speaking", "speak" to "speaking", "talking" to "speaking",
+        "fermeture" to "closing", "fin" to "closing", "outro" to "closing", "close" to "closing", "end" to "closing",
     )
 
     /** Une vidéo d'état : fichier importé ou vidéo livrée dans l'APK, lecture en boucle ou non, vitesse. */
@@ -87,11 +88,13 @@ object HoloAssets {
         for (s in STATES) {
             val (path, loop, speed) = wanted[s] ?: Triple("nox_$s.mp4", null, null)
             val candidates = listOf(path.substringAfterLast('/').lowercase(), "nox_$s.mp4")
-            val l = loop ?: (s != "startup")
+            val l = loop ?: (s != "startup" && s != "closing")
             val v = (speed ?: 1f).coerceIn(0.25f, 2f)
             if (fromFiles) {
-                val f = candidates.map { File(d, it) }.firstOrNull { it.length() > 0 } ?: continue
-                clips[s] = Clip(s, f.name, f, null, l, v)
+                val f = candidates.map { File(d, it) }.firstOrNull { it.length() > 0 }
+                if (f != null) clips[s] = Clip(s, f.name, f, null, l, v)
+                // un pack importé sans fermeture garde celle livrée dans l'appli
+                else if (s == "closing") bundled(ctx).firstOrNull { it == "nox_closing.mp4" }?.let { clips[s] = Clip(s, it, null, "$ASSETS/$it", false, 1f) }
             } else {
                 val n = candidates.firstOrNull { it in assets } ?: continue
                 clips[s] = Clip(s, n, null, "$ASSETS/$n", l, v)
@@ -219,6 +222,7 @@ object HoloAssets {
                 when (s) {
                     "startup" -> notes += "Pas de vidéo de démarrage : Nox ouvrira directement sur l'état en cours."
                     "idle" -> notes += "Pas de vidéo de repos : la boucle d'écoute sert aussi au repos."
+                    "closing" -> notes += "Pas de vidéo de fermeture : Nox se fermera sans animation."
                     else -> notes += "⚠ Il manque la vidéo « $label » (nox_$s.mp4)."
                 }
                 continue
@@ -273,7 +277,7 @@ object HoloAssets {
             STATES.mapNotNull { s -> p.clip(s)?.let { "${LABELS[s]} ${it.name}" } }.joinToString(", ") + " · transition ${p.transitionMs} ms"
     }
 
-    val LABELS = mapOf("startup" to "démarrage", "idle" to "repos", "listening" to "écoute", "thinking" to "réflexion", "speaking" to "parole")
+    val LABELS = mapOf("startup" to "démarrage", "idle" to "repos", "listening" to "écoute", "thinking" to "réflexion", "speaking" to "parole", "closing" to "fermeture")
 
     private fun displayName(ctx: Context, u: Uri): String {
         ctx.contentResolver.query(u, arrayOf(OpenableColumns.DISPLAY_NAME), null, null, null)?.use { cur ->

@@ -217,11 +217,41 @@ class MainActivity : Activity(), VoiceIn.Listener, VoiceOut.Listener, AudioCaptu
         if (isFinishing && !isChangingConfigurations && !prefs.background) Nox.shutdown()
     }
 
-    /** « Fermer l'app » du menu : tout s'arrête, modèle compris. */
-    fun closeApp() {
+    /** « Fermer l'app » du menu : Nox se défait en particules, puis tout s'arrête, modèle compris. */
+    fun closeApp() = farewell {
         Bubble.hide()
         finishAndRemoveTask()
         main.postDelayed({ Nox.shutdown() }, 250)
+    }
+
+    private var leaving = false
+
+    /** Vidéo de fermeture (yeux qui se ferment, visage qui se défait vers le socle), puis [then]. Un toucher abrège. */
+    private fun farewell(then: () -> Unit) {
+        if (leaving) return
+        val clip = runCatching { HoloAssets.load(this).clip("closing") }.getOrNull() ?: run { then(); return }
+        leaving = true
+        val decor = window.decorView as FrameLayout
+        val veil = FrameLayout(this).apply { setBackgroundColor(0xFF000000.toInt()); alpha = 0f; isClickable = true }
+        var done = false
+        lateinit var video: SplashVideo
+        val go = {
+            if (!done) {
+                done = true
+                then()
+                // l'écran peut rester en mémoire (retour sur Android 12+) : on rend la main proprement
+                main.postDelayed({ video.release(); decor.removeView(veil); leaving = false }, FAREWELL_CLEANUP_MS)
+            }
+        }
+        video = SplashVideo(this, clip) { main.post { go() } }
+        veil.setOnClickListener { go() }
+        val side = minOf(resources.displayMetrics.widthPixels, (resources.displayMetrics.heightPixels * 0.55f).toInt())
+        veil.addView(video.view, FrameLayout.LayoutParams(side, side, Gravity.CENTER))
+        decor.addView(veil, FrameLayout.LayoutParams(-1, -1))
+        veil.animate().alpha(1f).setDuration(FAREWELL_FADE_MS).start()
+        video.play()
+        main.postDelayed({ go() }, FAREWELL_MAX_MS)
+        NoxLog.i("HOLO", "Fermeture de Nox (${clip.name})")
     }
 
     // ================================================================ interface
@@ -655,7 +685,7 @@ class MainActivity : Activity(), VoiceIn.Listener, VoiceOut.Listener, AudioCaptu
     override fun onBackPressed() {
         if (::voicePage.isInitialized && voicePage.isOpen) closeVoicePage()
         else if (::cloudPage.isInitialized && cloudPage.isOpen) cloudPage.close()
-        else super.onBackPressed()
+        else farewell { super.onBackPressed() }
     }
 
     fun closeVoicePage() {
@@ -1810,6 +1840,10 @@ class MainActivity : Activity(), VoiceIn.Listener, VoiceOut.Listener, AudioCaptu
         /** Durée de l'écran de démarrage (un toucher le passe). */
         /** Une question sur « la photo » reste rattachée à la dernière image pendant 10 minutes. */
         private const val PHOTO_FOLLOW_MS = 10 * 60_000L
+        /** Fermeture : fondu au noir, durée maximale (la vidéo fait 2,75 s), nettoyage après le départ. */
+        private const val FAREWELL_FADE_MS = 200L
+        private const val FAREWELL_MAX_MS = 3500L
+        private const val FAREWELL_CLEANUP_MS = 700L
         /** Fiches récentes citées dans le point sur la mémoire. */
         private const val REVIEW_RECENT = 10
         const val SPLASH_MS = 10_000L
